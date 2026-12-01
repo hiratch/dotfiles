@@ -1,0 +1,15 @@
+#!/bin/sh
+# 公開リポジトリに組織固有の情報を入れないための、コミットのメッセージの検査。
+# 検査する文字列は pre-commit と同じ .git/info/sensitive-patterns。ファイルが無いことは pre-commit が通常のコミットで知らせる（衝突せずに結んだ merge のコミットでは pre-commit が走らない）ので、ここでは黙って通す。
+# 契約のテスト: tests/public-text-check。この hook か .claude/hooks/sensitive-text-guard を直したら流す。
+patterns="$(git rev-parse --git-common-dir)/info/sensitive-patterns"
+[ -s "$patterns" ] || exit 0
+
+# コメント行も検査する。cleanup の設定によってはメッセージに残り、公開されるため。この hook からは cleanup の設定もエディタを使ったかも分からないので、エディタで書くコミットでは、git が付けるコメント（ブランチ名、変更したパス、追跡していないファイルの名前）に当たっても止まる。エディタを開かない -m や -F のコミットでは、そのコメントは付かない。
+# commit -v の差分（区切りの行から後ろ）は検査しない。メッセージに入らず、組織の文字列を消すコミットでは削除行に当たって止まるため。区切りの行は -v で付いたものかを見分けないので、-m で書いたメッセージの中の区切りの形の行から後ろも検査しない。
+matches=$(sed -e '/^# -* >8 -*$/,$d' "$1" | grep -i -E -f "$patterns")
+if [ -n "$matches" ]; then
+    echo "commit-msg: コミットのメッセージが検査対象の文字列を含むため、commit を止めた:" >&2
+    printf '%s\n' "$matches" >&2
+    exit 1
+fi

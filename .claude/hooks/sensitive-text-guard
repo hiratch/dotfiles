@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""公開リポジトリに組織固有の情報を出さないための、gh で外に出す文面の検査。Claude Code の PreToolUse hook。
+
+検査する文字列は、作業ディレクトリの clone の .git/info/sensitive-patterns に 1 行 1 つの正規表現で置く（.githooks/pre-commit と同じファイル。文字列そのものを公開しないため clone ごとに置く）。空行は置かない。空の正規表現はすべての行に当たり、gh の書き込みとコミットをすべて止めるため。
+このファイルが無いリポジトリでは何もしない。
+
+判定:
+- gh の呼び出しがすべて読み取りだけのコマンド（pr view・list・diff、issue view・list、repo view、run view、search と、フィールドも入力も付けない GET の gh api）は照らさない。何も公開しないため
+- それ以外の gh を含む Bash のコマンドで、コマンドの文全体（heredoc の本文を含む）か、コマンドが名指す既存のファイル（--body-file の値、gh api の @ファイル、リダイレクトの元など）の中身に検査の文字列があれば拒否する
+- コマンドが検査の文字列のファイルそのものを字面どおりのパスで名指していれば、照合せずに拒否する。そのファイルを外に出させず、拒否の理由にも中身を並べないため
+- 本文をファイルから読む箇所（gh のファイルを取る引数、入力のリダイレクト、cat の引数）のパスが、シェルの展開（変数、$(...)、グロブ、ブレース展開、~ユーザー名、バックスラッシュの引用）か、コマンドの中の cd を経る相対パスで書かれていれば拒否し、展開済みの絶対パスで書き直させる。hook に渡るのは展開の前の文なので、そのファイルを読めないため
+- 検査そのものができなければ、ユーザーに確認を求める。検査できないまま通すと、外に出る文面が素通りするため
+
+gh の引数から本文だけを切り出すことはしない。本文の渡し方（引数、heredoc、ファイル、標準入力）が多く、切り出しの漏れはそのまま公開につながる。本文をファイルから読む箇所の一覧は、止める側にだけ使う。
+通す側に使う一覧は、何も公開しない読み取りの書き方だけにし、一覧の外の書き方は照らす。読み取りと取り違えると検査を飛ばすので、gh の呼び出しの語は引用を解いて取り、コマンド置換や閉じない引用符で語が決まらない呼び出しは読み取りとみなさない。gh api の書き込みの印（フィールド、入力、GET 以外のメソッド）は値を続けて書く綴りも前方一致で見て、短いフラグを続けて書いた形は書き込みとみなす。
+フィールドを付けた gh api は -X GET を明示していても照らす。メソッドとフィールドの組み合わせで読み取りを見分けると判定が増え、問い合わせを URL に書けば読み取りとして通せるため（GraphQL の読み取りは URL に書けないので、REST の GET に書き直す）。ブレース展開や xargs で渡すフラグは見ない。ブレース展開は、引用を解いた後の jq の式（{number,title} など）と見分けられず、読み取りを照らしてしまうため。
+gh と無関係な語やファイルに当たって止めることは、書き直しで済むので許す。
+組織を宛先にする gh のうち、書き込みは宛先の名前に当たって止まる。当たったときを確認に変えると、公開の文面に紛れ込んだときも止めるかが承認に委ねられるので、拒否のままにし、ユーザーに頼むよう理由で示す。宛先の名前だけを照合から外す形は採らない。宛先を字面で探すと、本文の中の宛先の書き方も宛先に見えて、公開の文面を照らさずに通すため。
+
+契約のテスト: tests/public-text-check。この hook か .githooks/commit-msg を直したら流す。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+PATTERNS_FILE = Path("info") / "sensitive-patterns"
+# 名指されたファイルとして読む大きさの上限。PR や Issue の本文には大きすぎる大きさにしてある。gist や release の資産として上げる、これより大きいファイルは検査しない
+MAX_FILE_BYTES = 1_000_000
+MAX_REPORTED_MATCHES = 10
+COMMAND_TIMEOUT_SECONDS = 10
+
+# シェルの 1 語。引用符の中は空白や区切りの文字を含みうる
+WORD = r"""(?:"[^"]*"|'[^']*'|[^\s;&|()<>`'"])+"""
+# 本文をファイルから読む箇所: gh のファイルを取る引数（-F は値を続けて書く形も取る。-F と --field は、gh api では key=@ファイル）、入力のリダイレクト（heredoc、プロセス置換、比較の <= を除く）、cat の引数
+BODY_FILE_OPTION = re.compile(rf"(?<![\w-])(--body-file|--notes-file|--input|--field|-F)(?:=|\s+|(?<=-F))({WORD})")
+INPUT_REDIRECT = re.compile(rf"(?<!<)<(?![<(=])\s*({WORD})")
+CAT_ARGUMENTS = re.compile(rf"(?<![\w-])cat((?:[ \t]+{WORD})+)")
+# hook が展開の前の文から解決できないパスの書き方
+SHELL_EXPANSION = re.compile(r"[$`*?\[{\\]|^~(?!/|$)")
+CHANGE_DIRECTORY = re.compile(r"(?<![\w-])(?:cd|pushd)(?=\s|$)")
+# 何も公開しない gh の呼び出し（副コマンドの組）。これと search、GET の gh api のほかは読み取りとみなさない
+READ_ONLY_SUBCOMMANDS = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("issue", "view"), ("issue", "list"), ("repo", "view"), ("run", "view")}
+# 引用符の外で 1 つの gh の呼び出しを終える文字（コマンドの区切り、パイプ、囲むサブシェルやコマンド置換の終わり）
+INVOCATION_END = set(";&|)\n")
+# コマンドの中の gh。別の語の一部の gh（gh-notes.md、~/src/gh/ など）は数えない
+GH_INVOCATION = re.compile(r"(?<![\w.-])gh(?![\w./-])")
+
+
+def main() -> None:
+    try:
+        payload = json.load(sys.stdin)
+        if payload.get("tool_name") != "Bash":
+            return
+        command = payload.get("tool_input", {}).get("command", "")
+        if not may_publish_with_gh(command):
+            return
+        check(command, Path(payload.get("cwd", ".")))
+    except Exception as error:  # 終了コード 1 で終わると、Claude Code は検査しないままコマンドを実行する
+        print_decision("ask", f"公開の文面の検査ができなかった（{error}）。外に出す文面に組織固有の情報が無いことを確かめてから承認する")
+
+
+def may_publish_with_gh(command: str) -> bool:
+    """gh で外に出しうるコマンドか。gh を含まないものと、gh の呼び出しがすべて読み取りだけのものは、何も出さない。"""
+    for match in GH_INVOCATION.finditer(command):
+        words = invocation_words(command, match.end())
+        if words is None or not is_read_only(words):
+            return True
+    return False
+
+
+def invocation_words(command: str, start: int) -> list[str] | None:
+    """start から 1 つの gh の呼び出しの終わりまでの語を、シェルの引用を解いて返す。
+
+    終わりは引用符の外の区切りの文字とし、バックスラッシュの後ろ（行の継続を含む）とリダイレクトの & は区切りにしない。
+    引用符の外で空白の後ろに来る # から後ろは、シェルと同じくコメントとして読まない。
+    引用符の外のコマンド置換・サブシェル（` と (）や、閉じない引用符を含むと、語が実行まで決まらないので None を返す（読み取りとみなさない側に倒す）。
+    """
+    quote = ""
+    index = start
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+        elif char == "\\":
+            index += 1
+        elif quote == '"':
+            if char == '"':
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "`(":
+            return None
+        elif char == "#" and command[index - 1].isspace():
+            break
+        elif char in INVOCATION_END and not is_redirection(command, index):
+            break
+        index += 1
+    try:
+        return shlex.split(command[start:index])
+    except ValueError:
+        return None
+
+
+def is_redirection(command: str, index: int) -> bool:
+    """index の文字が、区切りでなくリダイレクト（2>&1、&>、<&、>|）の & か | か。"""
+    before, after = command[index - 1 : index], command[index + 1 : index + 2]
+    if command[index] == "&":
+        return before in ("<", ">") or after == ">"
+    return command[index] == "|" and before == ">"
+
+
+def is_read_only(words: list[str]) -> bool:
+    """gh の後ろの語から、その呼び出しが何も公開しない読み取りかを見る。一覧の外の書き方は読み取りとみなさない。"""
+    if words[:1] == ["search"]:
+        return True
+    if words[:1] == ["api"]:
+        return is_read_only_api(words[1:])
+    return tuple(words[:2]) in READ_ONLY_SUBCOMMANDS
+
+
+def is_read_only_api(words: list[str]) -> bool:
+    """gh api の引数が、フィールドも入力も付けない GET か。
+
+    短いフラグは、-i と値を取る -H・-p・-q・-t と、メソッドの -X のほかは書き込みとみなす。-if のように続けて書くと、フィールドが隠れるため。
+    変数で書いた語（$ で始まる語）も書き込みとみなす。展開した後にフィールドになりうるため。
+    """
+    for index, word in enumerate(words):
+        following = words[index + 1] if index + 1 < len(words) else ""
+        if word.startswith("$"):
+            return False
+        if word.startswith(("--field", "--raw-field", "--input")):
+            return False
+        if word.startswith(("--method", "-X")):
+            method = word.removeprefix("--method").removeprefix("-X").removeprefix("=") or following
+            if method.upper() != "GET":
+                return False
+        elif word.startswith("-") and not word.startswith("--") and word != "-i" and not word.startswith(("-H", "-p", "-q", "-t")):
+            return False
+    return True
+
+
+def check(command: str, cwd: Path) -> None:
+    """検査の文字列のファイルがある clone でだけ文面を検査し、止めるときに判定を出す。"""
+    patterns = patterns_file(cwd)
+    if patterns is None:
+        return
+    files = named_files(command, cwd)
+    if any(path.samefile(patterns) for path in files):
+        print_decision(
+            "deny",
+            f"gh で外に出しうるコマンドが、検査の文字列のファイル（{patterns}）を名指しているため止めた。そのファイルの中身は、外にもこの理由にも出さない。"
+            "照合に使うなら、gh で書き込む呼び出しとは別の呼び出しにする",
+        )
+        return
+    matches = find_matches(command, files, patterns)
+    if matches:
+        shown = matches[:MAX_REPORTED_MATCHES]
+        if len(matches) > len(shown):
+            shown.append(f"…ほか {len(matches) - len(shown)} 件")
+        print_decision(
+            "deny",
+            f"外に出す文面に、検査の文字列（{patterns}）に当たる箇所があるため止めた。組織固有の情報を除いてから出し直す。フィールドを付けた gh api の読み取りなら、フィールドを付けずに問い合わせを URL に書けば、読み取りとして照らさない。"
+            "GraphQL（gh api graphql）の読み取りは URL に書けないので、REST の GET に書き直す。"
+            "宛先が組織のリポジトリへの書き込みで、その名前を除けないときに限り、このセッションでは打たずにユーザーに頼む"
+            "（ほかのセッションに頼むと、検査の文字列のファイルが無いそのセッションでは、この検査を経ずに出るため）。当たった箇所:\n"
+            + "\n".join(shown),
+        )
+        return
+    unresolved = unresolved_body_files(command)
+    if unresolved:
+        print_decision(
+            "deny",
+            "本文を読むファイルのパスを展開の前の文から解決できず、中身を検査できないため止めた。"
+            "変数・$(...)・グロブ・ブレース展開・~ユーザー名・バックスラッシュ・コマンドの中の cd を使わない絶対パスで書き直す"
+            "（本文に書いたコマンドの例が当たったなら、本文をファイルにして絶対パスで渡す）:\n"
+            + "\n".join(unresolved),
+        )
+
+
+def find_matches(command: str, files: list[Path], patterns: Path) -> list[str]:
+    """コマンドの文と、コマンドが名指すファイルの中身で、検査の文字列に当たった箇所を、拒否の理由に並べる形で返す。空なら当たりなし。
+
+    コマンドの文は Claude が書いた文なので、当たった行を全文で返す。名指したファイルは「パス:行番号:当たった部分」だけを返す。
+    ファイルの同じ行には、Claude の文脈に入れない値（.env のトークンなど）がありうるため。
+    """
+    found = [f"コマンド: {line}" for line in matching_lines(command, patterns)]
+    for path in files:
+        found += [f"{path}:{part}" for part in matched_parts(path.read_text(encoding="utf-8", errors="replace"), patterns)]
+    return found
+
+
+def named_files(command: str, cwd: Path) -> list[Path]:
+    """コマンドの文の語と本文をファイルから読む箇所の値のうち、作業ディレクトリから見て既にあるファイルを指すもの。"""
+    words = [candidate for word in re.split(r"[\s;&|()<>`]+", command) for candidate in path_candidates(word)]
+    files: list[Path] = []
+    for candidate in words + body_file_paths(command):
+        path = resolve_path(candidate, cwd)
+        # Path.is_file でなく os.path.isfile を使う。古い Python の Path.is_file は、名前が長すぎるといった調べられない語を例外にし、検査が確認に落ちるため
+        if path not in files and os.path.isfile(path) and path.stat().st_size <= MAX_FILE_BYTES:
+            files.append(path)
+    return files
+
+
+def path_candidates(word: str) -> list[str]:
+    """1 つの語から、ファイルのパスでありうる部分を返す。語そのものと、= の後ろ（どちらも先頭の @ を除く）。"""
+    word = word.strip("'\"")
+    candidates = [word, word.rsplit("=", 1)[1]] if "=" in word else [word]
+    return [stripped for candidate in candidates if (stripped := candidate.lstrip("@"))]
+
+
+def resolve_path(candidate: str, cwd: Path) -> Path:
+    """語を作業ディレクトリから見たパスにする。~ は ~/ の形だけを展開する（~10 や ~~取り消し~~ のような語はパスでないため）。"""
+    if candidate == "~" or candidate.startswith("~/"):
+        return Path.home() / candidate[2:]
+    return cwd / candidate
+
+
+def unresolved_body_files(command: str) -> list[str]:
+    """本文をファイルから読む箇所のうち、展開の前の文から解決できないパス。"""
+    changes_directory = CHANGE_DIRECTORY.search(command) is not None
+    return [
+        path
+        for path in body_file_paths(command)
+        if SHELL_EXPANSION.search(path) or (changes_directory and not path.startswith(("/", "~")))
+    ]
+
+
+def body_file_paths(command: str) -> list[str]:
+    """本文をファイルから読む箇所の値を、引用符を除いて返す。標準入力（-）と、gh api の -F・--field の key=value の値は除く。"""
+    words = [(match.group(1), match.group(2)) for match in BODY_FILE_OPTION.finditer(command)]
+    words += [("<", match.group(1)) for match in INPUT_REDIRECT.finditer(command)]
+    words += [("cat", word) for match in CAT_ARGUMENTS.finditer(command) for word in re.findall(WORD, match.group(1))]
+    paths = []
+    for source, word in words:
+        value = re.sub(r"[\"']", "", word)
+        if source in ("-F", "--field") and "=" in value:  # gh api の key=value。@ の後ろだけがファイル
+            value = value.split("=", 1)[1]
+            if not value.startswith("@"):
+                continue
+        value = value.removeprefix("@")
+        if value and not value.startswith("-"):  # - は標準入力、- で始まる語は cat のオプション
+            paths.append(value)
+    return paths
+
+
+def matching_lines(text: str, patterns: Path) -> list[str]:
+    """text のうち検査の文字列に当たる行の全文。"""
+    return run_grep(text, patterns).stdout.splitlines()
+
+
+def matched_parts(text: str, patterns: Path) -> list[str]:
+    """text のうち検査の文字列に当たった部分を「行番号:当たった部分」で返す。
+
+    当たったかは grep の終了コードで見る。-o は空の文字列の当たりを出さないので、出力で見ると、空の文字列にだけ当たる行を見落として通すため。
+    """
+    result = run_grep(text, patterns, "-n", "-o")
+    if result.returncode == 0 and not result.stdout:
+        return ["（空の文字列に当たった）"]
+    return result.stdout.splitlines()
+
+
+def run_grep(text: str, patterns: Path, *options: str) -> subprocess.CompletedProcess[str]:
+    """text を検査の文字列で照らす。照合は pre-commit と同じく grep -i -E -f で行い、正規表現の解釈をそろえる。"""
+    result = subprocess.run(
+        ["grep", "-i", "-E", *options, "-f", str(patterns)],
+        input=text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=COMMAND_TIMEOUT_SECONDS,
+    )
+    if result.returncode > 1:  # 0 は当たりあり、1 は当たりなし、2 以上は grep の失敗
+        raise subprocess.SubprocessError(f"grep が失敗した: {result.stderr.strip()}")
+    return result
+
+
+def patterns_file(cwd: Path) -> Path | None:
+    """作業ディレクトリの clone の検査の文字列のファイル。worktree では共通ディレクトリのものを使う。
+
+    Git の外、またはファイルが無いか空なら None。git がほかの理由で失敗したら例外にする（Git の外と同じに扱うと、検査しないまま通すため）。
+    """
+    result = subprocess.run(
+        ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        timeout=COMMAND_TIMEOUT_SECONDS,
+        env={**os.environ, "LC_ALL": "C"},  # Git の外かを誤りの文で見分けるので、訳されない文にする
+    )
+    if result.returncode != 0:
+        if "not a git repository" in result.stderr:
+            return None
+        raise subprocess.SubprocessError(f"git rev-parse が失敗した: {result.stderr.strip()}")
+    path = Path(result.stdout.strip()) / PATTERNS_FILE
+    return path if path.is_file() and path.stat().st_size > 0 else None
+
+
+def print_decision(decision: str, reason: str) -> None:
+    """PreToolUse の判定を出す。deny の理由は Claude に、ask の理由はユーザーに見える。"""
+    output = {"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason}
+    print(json.dumps({"hookSpecificOutput": output}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
