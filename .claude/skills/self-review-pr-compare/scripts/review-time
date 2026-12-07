@@ -8,10 +8,11 @@
 - 道具: それ以外の道具の結果で終わる空き
 - 生成: 残り（Claude が応答を組む時間）
 あわせて、ユーザーの返信から Claude の応答が終わるまでの待ちごとに、その後の思考の時間を、示した 1,000 字あたりで出し、1 分未満の待ちの後と 1 分以上の待ちの後に分ける。待つ間に文脈が抜けて読み直しが増えているかを見るため。
+思考からほかのセッションにいた時間を除いた値も並べる。思考の空きの間に、ほかのセッション（~/.claude/projects の下のほかの会話の記録。claude -p で起こした会話とサブエージェントは入れない）へのユーザーの入力があれば、ユーザーはその空きの一部をほかのセッションで過ごしたので、その空きをまるごと除く。除いた空きのうち、ほかのセッションへの最後の入力からこのセッションへの入力までを残した値も添える（ほかのセッションから戻ってこのセッションを読んでいた時間を残す読み）。思考の欄そのものは変えない（それまでの記録と比べるため）。
 
 使い方:
-  review-time <比べるスキルの名前>
-      環境変数 CLAUDE_CODE_SESSION_ID で今のセッションの会話の記録を特定し、そのスキルが最後に呼ばれた時点から今までを集計する
+  review-time <比べるスキルの名前> [--start <ISO 8601 の時刻>]
+      環境変数 CLAUDE_CODE_SESSION_ID で今のセッションの会話の記録を特定し、そのスキルが最後に呼ばれた時点（--start があればその時刻）から今までを集計する。スキルはユーザーしか呼べないので、同じ呼び出しの中で周を重ねたときは、周の始めの時刻を --start で渡す
   review-time --transcript <会話の記録の .jsonl> --start <ISO 8601 の時刻> --end <ISO 8601 の時刻>
       過去の回を、範囲を指定して集計する
 """
@@ -19,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -44,7 +46,8 @@ def main() -> None:
     parser.add_argument("--end")
     args = parser.parse_args()
     if args.transcript:
-        entries = load(Path(args.transcript))
+        transcript = Path(args.transcript)
+        entries = load(transcript)
         start, end = parse_time(args.start), parse_time(args.end)
     else:
         transcript = current_transcript()
@@ -52,12 +55,12 @@ def main() -> None:
             print("不明（CLAUDE_CODE_SESSION_ID から会話の記録を特定できない）")
             return
         entries = load(transcript)
-        start = last_invocation(entries, args.skill)
+        start = parse_time(args.start) if args.start else last_invocation(entries, args.skill)
         if start is None:
             print(f"不明（{args.skill} の呼び出しが会話の記録に無い）")
             return
         end = time.time()
-    print(summarize([e for e in entries if start <= e["_t"] <= end]))
+    print(summarize([e for e in entries if start <= e["_t"] <= end], other_sessions_inputs(transcript, start, end)))
 
 
 def current_transcript() -> Path | None:
@@ -66,6 +69,17 @@ def current_transcript() -> Path | None:
         return None
     found = list(PROJECTS_DIR.glob(f"*/{session}.jsonl"))
     return found[0] if len(found) == 1 else None
+
+
+def other_sessions_inputs(transcript: Path, start: float, end: float) -> list[float]:
+    """ほかのセッションへのユーザーの入力の、start〜end の時刻（昇順）。claude -p で起こした会話（entrypoint が sdk-cli）の入力はユーザーのものでないので除く。サブエージェントの記録は下の階層にあり、load も除く"""
+    times = []
+    for path in PROJECTS_DIR.glob("*/*.jsonl"):
+        # start より前に更新が止まった記録には、区間の中の入力が無い
+        if path.resolve() == transcript.resolve() or path.stat().st_mtime < start:
+            continue
+        times += [e["_t"] for e in load(path) if start <= e["_t"] <= end and wake_kind(e) == "human" and e.get("entrypoint") != "sdk-cli"]
+    return sorted(times)
 
 
 def last_invocation(entries: list[dict], skill: str | None) -> float | None:
@@ -82,7 +96,8 @@ def last_invocation(entries: list[dict], skill: str | None) -> float | None:
     return found
 
 
-def summarize(entries: list[dict]) -> str:
+def summarize(entries: list[dict], others: list[float]) -> str:
+    """others は、ほかのセッションへのユーザーの入力の時刻（昇順）"""
     gated = role_agent_names() | GATED_BUILTIN_AGENTS
     calls: dict[str, bool] = {}
     for e in entries:
@@ -94,6 +109,7 @@ def summarize(entries: list[dict]) -> str:
                 calls[c["id"]] = c.get("name") == "SendMessage"
     wakes = [(e["_t"], kind) for e in entries if (kind := wake_kind(e))]
     totals = {k: 0.0 for k in ("think", "away", "approval", "background", "tool", "model")}
+    elsewhere = returned = 0.0  # 思考のうち、ほかのセッションへの入力を挟んだ空きと、そのうち最後の入力から戻ってからの分
     for a, b in zip(entries, entries[1:]):
         gap = b["_t"] - a["_t"]
         if gap <= 0:
@@ -113,6 +129,11 @@ def summarize(entries: list[dict]) -> str:
             else:
                 kind = "tool"
         totals[kind] += gap
+        if kind == "think":
+            inside = others[bisect.bisect_right(others, a["_t"]):bisect.bisect_left(others, b["_t"])]
+            if inside:
+                elsewhere += gap
+                returned += b["_t"] - inside[-1]
     replies = sum(1 for e in entries if wake_kind(e) == "human")
     # 内訳の合計を経過とする。最後の記録から集計を走らせた時点までの空きは、何を待っていたか分からないので数えない
     active = sum(v for k, v in totals.items() if k != "away")
@@ -121,7 +142,8 @@ def summarize(entries: list[dict]) -> str:
     return (
         f"不在を除く経過 {m(active)} 分（不在 {m(totals['away'])} 分）: 思考 {m(totals['think'])}・承認の待ち {m(totals['approval'])}・"
         f"生成 {m(totals['model'])}・道具 {m(totals['tool'])}・背景の待ち {m(totals['background'])}／往復 {replies}／"
-        f"待ちの後の思考（1,000 字あたり）: 1 分未満の後 {short}・1 分以上の後 {long_}"
+        f"待ちの後の思考（1,000 字あたり）: 1 分未満の後 {short}・1 分以上の後 {long_}／"
+        f"ほかのセッションにいた時間を除く思考 {m(totals['think'] - elsewhere)}（戻ってからを残すと {m(totals['think'] - elsewhere + returned)}）"
     )
 
 
