@@ -1,10 +1,14 @@
 #!/bin/zsh
 # PreCompact の hook: 標準出力が会話の要約への指示として使われる（Claude Code の hooks の文書）。
 # 要約の約束の一覧で、Claude の判断がユーザーの指示として受け継がれないようにする。
+# 圧縮の後の Claude は、要約に残ったものだけを手がかりに判断するので、決まったことは何を約束するかと日付まで、直されたことは何を何に直したかまで残させる。
+# 話題だけが残ると、決まったことを当てる場面で中身を取り違え、直されたことが残らないと、直された判断をもう一度使う。
 cat <<'MSG'
 In the summary, wherever you list constraints, rules, promises, or decisions to keep, mark each item with where it came from:
 - (user) an instruction the user gave, with where they said it;
 - (agreed) a proposal from Claude that the user explicitly agreed to as that specific item, with where;
 - (Claude) Claude's own judgment or choice, including anything the user left for Claude to decide.
 Never list Claude's own judgment as if the user had instructed it. If you cannot tell where an item came from, mark it (source unknown) instead of guessing.
+For each such item, also state what it commits to in concrete terms (what must or must not happen, not only its topic) and the date it was made.
+Under a separate heading, list every correction made in this conversation: a judgment, claim, plan, or record that the user corrected, or that Claude found wrong and reported. For each, give what was wrong, what replaced it, the date, and where the correction is recorded, if anywhere. Keep these even when the corrected work looks finished, so that the corrected judgment is not used again.
 MSG

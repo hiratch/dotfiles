@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""会話の圧縮の後に、圧縮の前に触れていたスキルのファイルと案件メモリのファイルを Claude に示し、それに依って判断する前に読み直させる。Claude Code の SessionStart の hook（matcher は compact）で、標準出力が圧縮の後の文脈に足される。
+
+圧縮の後に戻るのは、要約と、呼び出したスキルの本文（上限まで）と、読むか編集したファイルのうち最近変わった 5 件までで、スキルの本文が指す参照のファイルや、案件メモリの引き継ぎは、その 5 件に入らなければ戻らない（Claude Code の文書の "What survives compaction"）。要約に手順や決定の中身が残るとは限らないので、読み直さないまま使うと、手順と違うやり方や古い決定で動くことがある。圧縮の前に何に触れたかは要約からは分からないので、会話の記録から拾って示す。
+
+- 拾うのは、Read・Edit・Write の道具で触れたパスと、Bash のコマンドに現れたパス（cat・sed・tail で読むことが多いため）。書き込んだものも、圧縮の後に中身が文脈に無いのは同じなので拾う。Bash では読んだか触れただけかを分けないので、grep や ls で触れただけのものも入る
+- 示すのは、今効いているスキルのディレクトリ（~/.claude/skills と作業ディレクトリの .claude/skills の実体）の下の .md と、~/.claude/projects/*/memory/ の直下の .md。MEMORY.md は圧縮の後に読み込み直されるので除く。この 2 つのディレクトリの外にあるスキルの写し（作業ディレクトリでない worktree や一時の場所のもの）は効いている手順ではないので、消えたファイルは読み直せないので、.md でないもの（スクリプト）は読む手順ではないので除く
+- 記録の全体から拾う。前の圧縮の後に足したこの一覧も要約に畳まれるので、圧縮のたびに初めから拾い直す
+- 新しく触れたものを上に置く。同じファイルを ~/.claude と実体の 2 つのパスで触れても 1 行にする
+
+使い方:
+  compact-reread
+      hook の入力 JSON を stdin から読み、示すものがあれば文を stdout に書く
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+# Bash のコマンドの中の、~/ か / で始まるパスの候補（~user の形は展開できないので拾わない）。グロブや変数の展開を含む箇所で切る（切れた残りは存在しないか .md でないので落ちる）
+PATH_IN_COMMAND = re.compile(r"(?:~/|/)[^\s'\"`;|&<>(){}\[\]$*?]+")
+
+NOTICE = (
+    "会話の圧縮の前に、次のファイルに触れていた（読んだ、書いた、コマンドで扱った。新しく触れた順）。中身は圧縮で文脈から落ちていることがあり、要約に手順や決定の中身が残っているとは限らない。"
+    "そこに書いてある手順・決定・引き継ぎに依って判断する前に、そのファイルを読み直す。\n"
+)
+
+
+def main() -> None:
+    hook_input = json.load(sys.stdin)
+    transcript = Path(hook_input["transcript_path"])
+    if not transcript.exists():
+        # --fork-session で分けた直後に圧縮すると、分けた会話の記録はまだ書かれていない（観測・2026-12）。拾えるものが無いので何も示さない
+        return
+    paths = files_to_reread(transcript, Path(hook_input["cwd"]))
+    if paths:
+        sys.stdout.write(NOTICE + "".join(f"- {p}\n" for p in paths))
+
+
+def files_to_reread(transcript: Path, cwd: Path) -> list[str]:
+    """記録に現れたパスのうち示すものを、実体のパスにまとめ、新しく触れた順に返す。"""
+    skill_dirs = {Path("~/.claude/skills").expanduser().resolve(), (cwd / ".claude/skills").resolve()}
+    projects_dir = Path("~/.claude/projects").expanduser().resolve()
+    last_seen: dict[str, int] = {}
+    for order, raw in enumerate(paths_in_transcript(transcript)):
+        path = Path(raw).expanduser().resolve()
+        if is_instruction_file(path, skill_dirs, projects_dir):
+            last_seen[str(path)] = order
+    return sorted(last_seen, key=last_seen.__getitem__, reverse=True)
+
+
+def paths_in_transcript(transcript: Path):
+    """Claude の Read・Edit・Write の file_path と、Bash のコマンドに現れたパスを、記録の順に返す。"""
+    with transcript.open(encoding="utf-8") as lines:
+        for line in lines:
+            if '"tool_use"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                # 記録は非同期に書かれるので、最後の行が書きかけのことがある
+                continue
+            if entry.get("type") != "assistant":
+                continue
+            for block in entry.get("message", {}).get("content") or []:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                tool_input = block.get("input") or {}
+                if block.get("name") in ("Read", "Edit", "Write"):
+                    yield tool_input.get("file_path", "")
+                elif block.get("name") == "Bash":
+                    yield from PATH_IN_COMMAND.findall(tool_input.get("command", ""))
+
+
+def is_instruction_file(path: Path, skill_dirs: set[Path], projects_dir: Path) -> bool:
+    if path.suffix != ".md" or not path.is_file():
+        return False
+    in_skill = any(path.is_relative_to(d) for d in skill_dirs)
+    in_memory = path.parent.name == "memory" and path.parent.parent.parent == projects_dir and path.name != "MEMORY.md"
+    return in_skill or in_memory
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,108 @@
+#!/bin/zsh
+# compact-reread（圧縮の後に、圧縮の前に触れていたスキルと案件メモリのファイルを示す hook）の契約のテスト。
+# 使い方: tests/compact-reread [dotfiles の作業ツリー（既定はこのスクリプトのあるリポジトリ）]
+# 一時のディレクトリを HOME にして、作り物の会話の記録だけを読ませる。本物の会話の記録は読まない。要るもの: zsh、python3。
+WT=${1:-${0:A:h:h}}
+HOOK=$WT/.claude/hooks/compact-reread
+T=$(mktemp -d)
+trap 'rm -rf $T' EXIT
+trap 'exit 130' INT TERM HUP
+pass=0; fail=0
+ok() { pass=$((pass+1)); echo "PASS $1"; }
+ng() { fail=$((fail+1)); echo "FAIL $1"; }
+
+# 一時の HOME に、dotfiles の実体と ~/.claude/skills のリンク、案件メモリ、worktree の写し、範囲の外のファイルを置く
+H=$T/home
+mkdir -p $H/dotfiles/.claude/skills/flow/references $H/dotfiles/.claude/skills/flow/scripts \
+  $H/.claude/projects/-proj/memory $H/wt/.claude/skills/flow/references
+ln -s $H/dotfiles/.claude/skills $H/.claude/skills
+for f in dotfiles/.claude/skills/flow/SKILL.md dotfiles/.claude/skills/flow/references/compare.md \
+  dotfiles/.claude/skills/flow/scripts/tool .claude/projects/-proj/memory/MEMORY.md \
+  .claude/projects/-proj/memory/handoff.md wt/.claude/skills/flow/references/compare.md notes.md; do
+  print x > $H/$f
+done
+R=${H:A}  # 実体のパス（macOS の一時のディレクトリはリンクの下にある）
+
+# 会話の記録を作る。引数は <ファイル> と、<道具>=<入力> の並び（Read・Edit・Write は file_path、Bash は command）。
+# broken は書きかけの最後の行
+cat > $T/mk.py <<'EOF'
+import json, sys
+out = []
+for i, spec in enumerate(sys.argv[2:]):
+    if spec == "broken":
+        out.append('{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_pa')
+        continue
+    tool, arg = spec.split("=", 1)
+    key = "file_path" if tool in ("Read", "Edit", "Write") else "command"
+    block = {"type": "tool_use", "id": f"t{i}", "name": tool, "input": {key: arg}}
+    out.append(json.dumps({"type": "assistant", "uuid": f"u{i}", "message": {"content": [block]}}, ensure_ascii=False))
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+EOF
+# hook を走らせる。$1 は作業ディレクトリ、残りは記録の並び。出力を $T/out に置く
+run() {
+  local cwd=$1; shift
+  python3 $T/mk.py $T/transcript.jsonl "$@"
+  print -r -- "{\"transcript_path\": \"$T/transcript.jsonl\", \"cwd\": \"$cwd\", \"source\": \"compact\", \"hook_event_name\": \"SessionStart\", \"session_id\": \"s\"}" \
+    | HOME=$H $HOOK > $T/out 2> $T/err
+  code=$?
+}
+# 一覧の行（"- " で始まる行）だけを取り出す
+listed() { sed -n 's/^- //p' $T/out }
+
+TRANSCRIPT=(
+  "Read=~/.claude/skills/flow/references/compare.md"
+  "Bash=tail -n 5 ~/.claude/projects/-proj/memory/handoff.md"
+  "Read=$H/.claude/projects/-proj/memory/MEMORY.md"
+  "Bash=diff $H/wt/.claude/skills/flow/references/compare.md $H/notes.md"
+  "Bash=$H/.claude/skills/flow/scripts/tool --x; cat $H/.claude/skills/flow/references/gone.md"
+  "Bash=cat $H/dotfiles/.claude/skills/flow/SKILL.md"
+  "Read=$H/dotfiles/.claude/skills/flow/references/compare.md"
+  broken
+)
+
+run $H/dotfiles $TRANSCRIPT
+# 書きかけの行（最後の行）があっても止まらない
+if (( code == 0 )) && [[ ! -s $T/err ]]; then ok "書きかけの行があっても止まらない"; else ng "書きかけの行があっても止まらない"; cat $T/err; fi
+# 示すのは、Read と Bash で触れた、効いているスキルと案件メモリの .md だけ。
+# MEMORY.md、効いていないスキルの写し（worktree）、範囲の外、消えたファイル、.md でないもの（スクリプト）は示さない
+expected="$R/.claude/projects/-proj/memory/handoff.md
+$R/dotfiles/.claude/skills/flow/SKILL.md
+$R/dotfiles/.claude/skills/flow/references/compare.md"
+if [[ $(listed | LC_ALL=C sort -u) == $expected ]]; then ok "示すファイルだけを示す"
+else ng "示すファイルだけを示す"; print -r -- "--- 期待"; print -r -- $expected; print -r -- "--- 実際"; cat $T/out $T/err; fi
+# ~/.claude のリンクと実体の 2 つのパスで触れたファイルは、実体のパスの 1 行にまとめる
+if [[ -z $(listed | sort | uniq -d) ]] && ! listed | grep -q "^$H/.claude/skills/"; then ok "同じファイルを実体のパスの 1 行にまとめる"
+else ng "同じファイルを実体のパスの 1 行にまとめる"; cat $T/out; fi
+# 新しく触れたものを上に置く（compare.md は最初と最後に触れたので、最後の位置で数える）
+order="$R/dotfiles/.claude/skills/flow/references/compare.md
+$R/dotfiles/.claude/skills/flow/SKILL.md
+$R/.claude/projects/-proj/memory/handoff.md"
+if [[ $(listed) == $order ]]; then ok "新しく触れた順に並べる"; else ng "新しく触れた順に並べる"; cat $T/out; fi
+if grep -q '読み直す' $T/out; then ok "一覧に、読み直す指示を添える"; else ng "一覧に、読み直す指示を添える"; fi
+
+# Edit と Write の道具で書いたファイルも、圧縮の後に中身が文脈に無いのは同じなので示す
+run $H/dotfiles "Write=$H/.claude/projects/-proj/memory/handoff.md" "Edit=$H/dotfiles/.claude/skills/flow/SKILL.md"
+written="$R/.claude/projects/-proj/memory/handoff.md
+$R/dotfiles/.claude/skills/flow/SKILL.md"
+if [[ $(listed | LC_ALL=C sort) == $written ]]; then ok "Edit と Write の道具で書いたファイルも示す"
+else ng "Edit と Write の道具で書いたファイルも示す"; cat $T/out $T/err; fi
+
+# 作業ディレクトリのスキルは、その作業ディレクトリで動いているときに効いているので示す
+run $H/wt $TRANSCRIPT
+if listed | grep -qx "$R/wt/.claude/skills/flow/references/compare.md"; then ok "作業ディレクトリの .claude/skills の下のファイルを示す"
+else ng "作業ディレクトリの .claude/skills の下のファイルを示す"; cat $T/out $T/err; fi
+
+# 示すものが無ければ、何も書かない（圧縮の後の文脈に何も足さない）
+run $H/dotfiles "Read=$H/.claude/projects/-proj/memory/MEMORY.md" "Bash=cat $H/notes.md"
+if [[ ! -s $T/out && ! -s $T/err ]]; then ok "示すものが無ければ何も書かない"; else ng "示すものが無ければ何も書かない"; cat $T/out $T/err; fi
+
+# 会話の記録がまだ無ければ（分けた直後の圧縮）、止まらずに何も書かない
+print -r -- "{\"transcript_path\": \"$T/missing.jsonl\", \"cwd\": \"$H/dotfiles\", \"source\": \"compact\", \"hook_event_name\": \"SessionStart\", \"session_id\": \"s\"}" \
+  | HOME=$H $HOOK > $T/out 2> $T/err
+code=$?
+if (( code == 0 )) && [[ ! -s $T/out && ! -s $T/err ]]; then ok "会話の記録がまだ無ければ、止まらずに何も書かない"
+else ng "会話の記録がまだ無ければ、止まらずに何も書かない"; cat $T/out $T/err; fi
+
+echo "passed $pass, failed $fail"
+(( fail == 0 ))
