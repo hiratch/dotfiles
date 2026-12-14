@@ -14,11 +14,12 @@ ng() { fail=$((fail+1)); echo "FAIL $1"; }
 # 一時の HOME に、dotfiles の実体と ~/.claude/skills のリンク、案件メモリ、worktree の写し、範囲の外のファイルを置く
 H=$T/home
 mkdir -p $H/dotfiles/.claude/skills/flow/references $H/dotfiles/.claude/skills/flow/scripts \
-  $H/.claude/projects/-proj/memory $H/wt/.claude/skills/flow/references
+  $H/.claude/projects/-proj/memory $H/wt/.claude/skills/flow/references $H/other/memory
 ln -s $H/dotfiles/.claude/skills $H/.claude/skills
 for f in dotfiles/.claude/skills/flow/SKILL.md dotfiles/.claude/skills/flow/references/compare.md \
   dotfiles/.claude/skills/flow/scripts/tool .claude/projects/-proj/memory/MEMORY.md \
-  .claude/projects/-proj/memory/handoff.md wt/.claude/skills/flow/references/compare.md notes.md; do
+  .claude/projects/-proj/memory/handoff.md wt/.claude/skills/flow/references/compare.md notes.md \
+  dotfiles/.claude/skills/flow/references/grep-only.md other/memory/x.md; do
   print x > $H/$f
 done
 R=${H:A}  # 実体のパス（macOS の一時のディレクトリはリンクの下にある）
@@ -33,7 +34,7 @@ for i, spec in enumerate(sys.argv[2:]):
         out.append('{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_pa')
         continue
     tool, arg = spec.split("=", 1)
-    key = "file_path" if tool in ("Read", "Edit", "Write") else "command"
+    key = "file_path" if tool in ("Read", "Edit", "Write") else "path" if tool == "Grep" else "command"
     block = {"type": "tool_use", "id": f"t{i}", "name": tool, "input": {key: arg}}
     out.append(json.dumps({"type": "assistant", "uuid": f"u{i}", "message": {"content": [block]}}, ensure_ascii=False))
 with open(sys.argv[1], "w", encoding="utf-8") as f:
@@ -58,6 +59,8 @@ TRANSCRIPT=(
   "Bash=$H/.claude/skills/flow/scripts/tool --x; cat $H/.claude/skills/flow/references/gone.md"
   "Bash=cat $H/dotfiles/.claude/skills/flow/SKILL.md"
   "Read=$H/dotfiles/.claude/skills/flow/references/compare.md"
+  "Read=$H/other/memory/x.md"
+  "Grep=$H/dotfiles/.claude/skills/flow/references/grep-only.md"
   broken
 )
 
@@ -65,7 +68,7 @@ run $H/dotfiles $TRANSCRIPT
 # 書きかけの行（最後の行）があっても止まらない
 if (( code == 0 )) && [[ ! -s $T/err ]]; then ok "書きかけの行があっても止まらない"; else ng "書きかけの行があっても止まらない"; cat $T/err; fi
 # 示すのは、Read と Bash で触れた、効いているスキルと案件メモリの .md だけ。
-# MEMORY.md、効いていないスキルの写し（worktree）、範囲の外、消えたファイル、.md でないもの（スクリプト）は示さない
+# MEMORY.md、効いていないスキルの写し（worktree）、範囲の外（~/.claude/projects の外の memory/ を含む）、消えたファイル、.md でないもの（スクリプト）、Grep の道具で触れただけのものは示さない
 expected="$R/.claude/projects/-proj/memory/handoff.md
 $R/dotfiles/.claude/skills/flow/SKILL.md
 $R/dotfiles/.claude/skills/flow/references/compare.md"
