@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """会話の圧縮の後に、圧縮の前に触れていたスキル・担当の本文・案件メモリのファイルを Claude に示し、それに依って判断する前に読み直させる。Claude Code の SessionStart の hook（matcher は compact）で、標準出力が圧縮の後の文脈に足される。
 
-圧縮の後に戻るのは、要約と、呼び出したスキルの本文（上限まで）と、読むか編集したファイルのうち最近変わった 5 件までで、スキルの本文が指す参照のファイル、ファイルとして読んだ担当の本文、案件メモリの引き継ぎは、その 5 件に入らなければ戻らない（Claude Code の文書の "What survives compaction"）。要約に手順や決定の中身が残るとは限らないので、読み直さないまま使うと、手順と違うやり方や古い決定で動くことがある。圧縮の前に何に触れたかは要約には一部しか載らないので、会話の記録から拾って示す。
+圧縮の前に読んだファイルの中身は、圧縮の後の文脈に戻るとは限らない（Claude Code の文書の "What survives compaction"）。要約にも、手順や決定の中身や、何に触れたかが残るとは限らないので、読み直さないまま使うと、手順と違うやり方や古い決定で動くことがある。そこで、会話の記録から拾って示す。
 
-- 拾うのは、Read・Edit・Write の道具で触れたパスと、Bash のコマンドに現れたパス（cat・sed・tail で読むことが多いため）。書き込んだものも、圧縮の後に中身が文脈に無いのは同じなので拾う。Bash では読んだか触れただけかを分けないので、grep や ls で触れただけのものも入る。相対パスは、記録のその行の作業ディレクトリ（前のコマンドの cd が次のコマンドに残ったときは、その先）から、同じコマンドの中で前にある cd の先を順に辿って解く。cd の先は ~ のほかは展開しないので、変数や cd - の後の相対パスは、無いディレクトリの下になって載らない
-- 示すのは、次の場所の実体の下の .md
-  - スキル: ~/.claude/skills と、作業ディレクトリの .claude/skills（同じ名前のスキルが両方にあれば、~/.claude/skills のものが効く）
-  - 担当の本文: ~/.claude/agents（作業ディレクトリから上の .claude/agents は見ない。同じ名前の担当がそこにあれば、そこにあるものが効く）
+- 拾うのは、Read・Edit・Write の道具で触れたパスと、Bash のコマンドに現れたパス（cat・sed・tail で読むことが多いため）。書き込んだものも、圧縮の後に中身が文脈に無いのは同じなので拾う。スキルの呼び出しは拾わない（呼び出したスキルの本文は、圧縮の後に Claude Code が上限まで入れ直す）
+- Bash では、/ か ~/ で始まるパスと、相対パスで書いた .md を拾い、読んだか触れただけかは分けない。相対パスは、記録のその行の作業ディレクトリ（前のコマンドの cd が次のコマンドに残ったときは、その先）から、同じコマンドの中で前にある cd の先を順に辿って解く（cd の先は ~ のほかは展開せず、効いたかも見分けない）。これに当たらない書き方（変数を含むパス、波括弧の展開など）は拾わず、cd でない移動（git -C など）は辿らない
+- 示すのは、拾ったパスの実体が次に当たる .md
+  - スキルと担当の本文: パスに .claude/skills/ か .claude/agents/ を含む。読み直すべきは前に読んだ版なので、Claude Code の中で効いているかも、どこにある写しかも問わない
   - 案件メモリ: ~/.claude/projects/*/memory/ の直下
 - 次のものは示さない
-  - MEMORY.md: 今の案件のものは、圧縮の後に読み込み直される。ほかの案件のものは、触れることがまれなので、判定を簡単に保つために一緒に除く
-  - 作業ディレクトリでない worktree や一時の場所にあるスキルの写し: 効いている手順ではない
+  - MEMORY.md: 今の案件のものは、圧縮の後に Claude Code が読み込み直す。ほかの案件のものは、触れることがまれなので、判定を簡単に保つために一緒に除く
   - 消えたファイル: 読み直せない
-  - .md でないもの（スクリプト）: 読む手順ではない
 - 記録の全体から拾う。前の圧縮の後に足したこの一覧も要約に畳まれるので、圧縮のたびに初めから拾い直す
 - 新しく触れたものを上に置く。同じファイルを ~/.claude と実体の 2 つのパスで触れても 1 行にする
 
@@ -60,21 +58,15 @@ def main() -> None:
 
 def files_to_reread(transcript: Path, cwd: Path) -> list[str]:
     """記録に現れたパスのうち示すものを、実体のパスにまとめ、新しく触れた順に返す。"""
-    # 作業ディレクトリは hook が受け取るもので、cd が次のコマンドに残っていれば、その先になる。Claude Code はプロジェクトのスキルを会話を始めたディレクトリから上へ探すが、作業ディレクトリの親は見ない
-    skill_and_agent_dirs = {
-        Path("~/.claude/skills").expanduser().resolve(),
-        (cwd / ".claude/skills").resolve(),
-        Path("~/.claude/agents").expanduser().resolve(),
-    }
     projects_dir = Path("~/.claude/projects").expanduser().resolve()
     last_seen: dict[str, int] = {}
     for order, (raw, base_dirs) in enumerate(paths_in_transcript(transcript)):
         try:
             # 起点を順に辿る。絶対パスは、それより前を置き換える（シェルの cd と同じ）
             path = cwd.joinpath(*(Path(d).expanduser() for d in base_dirs), Path(raw).expanduser()).resolve()
-            shown = is_instruction_file(path, skill_and_agent_dirs, projects_dir)
+            shown = is_instruction_file(path, projects_dir)
         except (OSError, ValueError, RuntimeError):
-            # パスとして解けない文字列（NUL を含む、~user の形、長すぎる名前）や、辿れない場所（権限、リンクのループ）が記録に現れることがある。その 1 件だけを飛ばし、ほかのファイルは示す
+            # パスとして解けない文字列（NUL を含む、~user の形）や、OS が扱えない名前や場所（長すぎる名前、権限、リンクのループ）が記録に現れることがある。その 1 件だけを飛ばし、ほかのファイルは示す
             continue
         if shown:
             last_seen[str(path)] = order
@@ -117,10 +109,10 @@ def cd_targets_before(command: str, end: int) -> list[str]:
     return [(cd.group(1) or "~").strip("'\"") for cd in CD_IN_COMMAND.finditer(command, 0, end)]
 
 
-def is_instruction_file(path: Path, skill_and_agent_dirs: set[Path], projects_dir: Path) -> bool:
+def is_instruction_file(path: Path, projects_dir: Path) -> bool:
     if path.suffix != ".md" or not path.is_file():
         return False
-    in_skill_or_agent = any(path.is_relative_to(d) for d in skill_and_agent_dirs)
+    in_skill_or_agent = any(parent == ".claude" and child in ("skills", "agents") for parent, child in zip(path.parts, path.parts[1:]))
     in_memory = path.parent.name == "memory" and path.parent.parent.parent == projects_dir and path.name != "MEMORY.md"
     return in_skill_or_agent or in_memory
 
