@@ -69,16 +69,22 @@ def files_to_reread(transcript: Path, cwd: Path) -> list[str]:
     projects_dir = Path("~/.claude/projects").expanduser().resolve()
     last_seen: dict[str, int] = {}
     for order, (raw, base_dirs) in enumerate(paths_in_transcript(transcript)):
-        # 起点を順に辿る。絶対パスは、それより前を置き換える（シェルの cd と同じ）
-        path = cwd.joinpath(*(Path(d).expanduser() for d in base_dirs), Path(raw).expanduser()).resolve()
-        if is_instruction_file(path, skill_and_agent_dirs, projects_dir):
+        try:
+            # 起点を順に辿る。絶対パスは、それより前を置き換える（シェルの cd と同じ）
+            path = cwd.joinpath(*(Path(d).expanduser() for d in base_dirs), Path(raw).expanduser()).resolve()
+            shown = is_instruction_file(path, skill_and_agent_dirs, projects_dir)
+        except (OSError, ValueError, RuntimeError):
+            # パスとして解けない文字列（NUL を含む、~user の形、長すぎる名前）や、辿れない場所（権限、リンクのループ）が記録に現れることがある。その 1 件だけを飛ばし、ほかのファイルは示す
+            continue
+        if shown:
             last_seen[str(path)] = order
     return sorted(last_seen, key=last_seen.__getitem__, reverse=True)
 
 
 def paths_in_transcript(transcript: Path):
     """Claude の Read・Edit・Write の file_path と、Bash のコマンドに現れたパスを、それを解く起点のディレクトリの並び（記録のその行の作業ディレクトリと、同じコマンドの中で前にある cd の先）と組にして、記録の順に返す。"""
-    with transcript.open(encoding="utf-8") as lines:
+    # 書きかけの最後の行は多バイト文字の途中で切れていることがあるので、復号できないバイトは置き換え、その行は下の json.loads で飛ばす
+    with transcript.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
             if '"tool_use"' not in line:
                 continue

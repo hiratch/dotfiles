@@ -27,22 +27,24 @@ R=${H:A}  # 実体のパス（macOS の一時のディレクトリはリンク�
 
 # 会話の記録を作る。引数は <ファイル>、<各行の作業ディレクトリの既定>、<道具>[@<その行の作業ディレクトリ>]=<入力> の並び
 # （Read・Edit・Write は file_path、Grep は path、Bash は command）。
-# broken は書きかけの最後の行
+# broken は書きかけの最後の行（多バイト文字の途中で切れている）、nul は NUL 文字を含む Bash のコマンド（zsh の引数では渡せないため）
 cat > $T/mk.py <<'EOF'
 import json, sys
 out = []
 for i, spec in enumerate(sys.argv[3:]):
     if spec == "broken":
-        out.append('{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_pa')
+        out.append('{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/読'.encode()[:-2])
         continue
+    if spec == "nul":
+        spec = "Bash=cat /tmp/x\0y.md"
     tool, arg = spec.split("=", 1)
     tool, _, cwd = tool.partition("@")
     key = "file_path" if tool in ("Read", "Edit", "Write") else "path" if tool == "Grep" else "command"
     block = {"type": "tool_use", "id": f"t{i}", "name": tool, "input": {key: arg}}
     entry = {"type": "assistant", "uuid": f"u{i}", "cwd": cwd or sys.argv[2], "message": {"content": [block]}}
-    out.append(json.dumps(entry, ensure_ascii=False))
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    f.write("\n".join(out) + "\n")
+    out.append(json.dumps(entry, ensure_ascii=False).encode())
+with open(sys.argv[1], "wb") as f:
+    f.write(b"\n".join(out) + b"\n")
 EOF
 # hook を走らせる。$1 は作業ディレクトリ（hook の入力と、記録の各行の既定）、残りは記録の並び。出力を $T/out に置く
 run() {
@@ -133,6 +135,11 @@ else ng "同じコマンドの中の cd の後の相対パスを、cd の先で�
 run $H/dotfiles "Bash@$H/dotfiles/.claude/skills/flow=cd \"\$D\" && cat references/compare.md" "Bash@$H/dotfiles/.claude/skills/flow=cd - && cat SKILL.md"
 if (( code == 0 )) && [[ ! -s $T/out && ! -s $T/err ]]; then ok "cd の先が分からなければ、その後の相対パスは示さない"
 else ng "cd の先が分からなければ、その後の相対パスは示さない"; cat $T/out $T/err; fi
+
+# パスとして解けない文字列（~user の形、NUL 文字を含むもの）が記録にあっても止まらず、ほかのファイルは示す
+run $H/dotfiles "Read=~nosuchuser-compact-reread/x.md" nul "Read=$H/dotfiles/.claude/skills/flow/SKILL.md"
+if (( code == 0 )) && [[ ! -s $T/err && $(listed) == "$R/dotfiles/.claude/skills/flow/SKILL.md" ]]; then ok "解けないパスがあっても止まらず、ほかのファイルは示す"
+else ng "解けないパスがあっても止まらず、ほかのファイルは示す"; cat $T/out $T/err; fi
 
 # 示すものが無ければ、何も書かない（圧縮の後の文脈に何も足さない）
 run $H/dotfiles "Read=$H/.claude/projects/-proj/memory/MEMORY.md" "Bash=cat $H/notes.md"
