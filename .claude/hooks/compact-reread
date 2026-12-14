@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""会話の圧縮の後に、圧縮の前に触れていたスキルのファイルと案件メモリのファイルを Claude に示し、それに依って判断する前に読み直させる。Claude Code の SessionStart の hook（matcher は compact）で、標準出力が圧縮の後の文脈に足される。
+"""会話の圧縮の後に、圧縮の前に触れていたスキル・担当の本文・案件メモリのファイルを Claude に示し、それに依って判断する前に読み直させる。Claude Code の SessionStart の hook（matcher は compact）で、標準出力が圧縮の後の文脈に足される。
 
-圧縮の後に戻るのは、要約と、呼び出したスキルの本文（上限まで）と、読むか編集したファイルのうち最近変わった 5 件までで、スキルの本文が指す参照のファイルや、案件メモリの引き継ぎは、その 5 件に入らなければ戻らない（Claude Code の文書の "What survives compaction"）。要約に手順や決定の中身が残るとは限らないので、読み直さないまま使うと、手順と違うやり方や古い決定で動くことがある。圧縮の前に何に触れたかは要約には一部しか載らないので、会話の記録から拾って示す。
+圧縮の後に戻るのは、要約と、呼び出したスキルの本文（上限まで）と、読むか編集したファイルのうち最近変わった 5 件までで、スキルの本文が指す参照のファイル、ファイルとして読んだ担当の本文、案件メモリの引き継ぎは、その 5 件に入らなければ戻らない（Claude Code の文書の "What survives compaction"）。要約に手順や決定の中身が残るとは限らないので、読み直さないまま使うと、手順と違うやり方や古い決定で動くことがある。圧縮の前に何に触れたかは要約には一部しか載らないので、会話の記録から拾って示す。
 
-- 拾うのは、Read・Edit・Write の道具で触れたパスと、Bash のコマンドに現れたパス（cat・sed・tail で読むことが多いため）。書き込んだものも、圧縮の後に中身が文脈に無いのは同じなので拾う。Bash では読んだか触れただけかを分けないので、grep や ls で触れただけのものも入る
-- 示すのは、今効いているスキルのディレクトリ（~/.claude/skills と作業ディレクトリの .claude/skills の実体）の下の .md と、~/.claude/projects/*/memory/ の直下の .md。MEMORY.md は圧縮の後に読み込み直されるので除く。この 2 つのディレクトリの外にあるスキルの写し（作業ディレクトリでない worktree や一時の場所のもの）は効いている手順ではないので、消えたファイルは読み直せないので、.md でないもの（スクリプト）は読む手順ではないので除く
+- 拾うのは、Read・Edit・Write の道具で触れたパスと、Bash のコマンドに現れたパス（cat・sed・tail で読むことが多いため）。書き込んだものも、圧縮の後に中身が文脈に無いのは同じなので拾う。Bash では読んだか触れただけかを分けないので、grep や ls で触れただけのものも入る。相対パスは、記録のその行の作業ディレクトリ（前のコマンドの cd が次のコマンドに残ったときは、その先）から、同じコマンドの中で前にある cd の先を順に辿って解く。cd の先は ~ のほかは展開しないので、変数や cd - の後の相対パスは、無いディレクトリの下になって載らない
+- 示すのは、次の場所の実体の下の .md
+  - スキル: ~/.claude/skills と、作業ディレクトリの .claude/skills（同じ名前のスキルが両方にあれば、~/.claude/skills のものが効く）
+  - 担当の本文: ~/.claude/agents（作業ディレクトリから上の .claude/agents は見ない。同じ名前の担当がそこにあれば、そこにあるものが効く）
+  - 案件メモリ: ~/.claude/projects/*/memory/ の直下
+- 次のものは示さない
+  - MEMORY.md: 今の案件のものは、圧縮の後に読み込み直される。ほかの案件のものは、触れることがまれなので、判定を簡単に保つために一緒に除く
+  - 作業ディレクトリでない worktree や一時の場所にあるスキルの写し: 効いている手順ではない
+  - 消えたファイル: 読み直せない
+  - .md でないもの（スクリプト）: 読む手順ではない
 - 記録の全体から拾う。前の圧縮の後に足したこの一覧も要約に畳まれるので、圧縮のたびに初めから拾い直す
 - 新しく触れたものを上に置く。同じファイルを ~/.claude と実体の 2 つのパスで触れても 1 行にする
 
@@ -22,11 +30,19 @@ import re
 import sys
 from pathlib import Path
 
+# シェルの語を区切る文字。コマンドの中のパスの候補は、ここで切る
+WORD_DELIMITERS = r"\s'\"`;|&<>(){}\[\]"
 # Bash のコマンドの中の、~/ か / で始まるパスの候補（~user の形は展開できないので拾わない）。グロブや変数の展開を含む箇所で切る（切れた残りは存在しないか .md でないので落ちる）
-PATH_IN_COMMAND = re.compile(r"(?:~/|/)[^\s'\"`;|&<>(){}\[\]$*?]+")
+PATH_IN_COMMAND = re.compile(rf"(?:~/|/)[^{WORD_DELIMITERS}$*?]+")
+# Bash のコマンドの中の、相対パスで書いた .md の候補（語の初めから .md までで、グロブ・変数の展開・オプション・URL を含まないもの）
+RELATIVE_MD_IN_COMMAND = re.compile(rf"(?<![^{WORD_DELIMITERS}=])[^{WORD_DELIMITERS}$*?~/:-][^{WORD_DELIMITERS}$*?:]*\.md(?![\w.])")
+# Bash のコマンドの中の cd と、その先（引数の無い cd では、先も無い）。行頭か、; & | ( 改行の後に置いたもの（間は空白だけ）を見る（if の then の後などは見ない）。空白を含む先は、空白の前で切れる。
+# ( ) の中だけで効く cd、失敗した cd、pushd は見分けないので、その後の相対パスは外れるか、そこにある同じ相対パスの別のファイルとして載ることがある
+CD_IN_COMMAND = re.compile(r"(?:^|[;&|(\n])[ \t]*cd(?=$|[\s;&|)])(?:[ \t]+([^\s;&|)]+))?")
 
 NOTICE = (
-    "会話の圧縮の前に、次のファイルに触れていた（読んだ、書いた、コマンドで扱った。新しく触れた順）。中身は圧縮で文脈から落ちていることがあり、要約に手順や決定の中身が残っているとは限らない。"
+    "会話の圧縮の前に、スキル・担当の本文・案件メモリのファイルのうち、次のものに触れていた（読んだ、書いた、コマンドで扱った。新しく触れた順）。"
+    "中身は圧縮で文脈から落ちていることがあり、要約に手順や決定の中身が残っているとは限らない。"
     "そこに書いてある手順・決定・引き継ぎに依って判断する前に、そのファイルを読み直す。\n"
 )
 
@@ -44,18 +60,24 @@ def main() -> None:
 
 def files_to_reread(transcript: Path, cwd: Path) -> list[str]:
     """記録に現れたパスのうち示すものを、実体のパスにまとめ、新しく触れた順に返す。"""
-    skill_dirs = {Path("~/.claude/skills").expanduser().resolve(), (cwd / ".claude/skills").resolve()}
+    # 作業ディレクトリは hook が受け取るもので、cd が次のコマンドに残っていれば、その先になる。Claude Code はプロジェクトのスキルを会話を始めたディレクトリから上へ探すが、作業ディレクトリの親は見ない
+    skill_and_agent_dirs = {
+        Path("~/.claude/skills").expanduser().resolve(),
+        (cwd / ".claude/skills").resolve(),
+        Path("~/.claude/agents").expanduser().resolve(),
+    }
     projects_dir = Path("~/.claude/projects").expanduser().resolve()
     last_seen: dict[str, int] = {}
-    for order, raw in enumerate(paths_in_transcript(transcript)):
-        path = Path(raw).expanduser().resolve()
-        if is_instruction_file(path, skill_dirs, projects_dir):
+    for order, (raw, base_dirs) in enumerate(paths_in_transcript(transcript)):
+        # 起点を順に辿る。絶対パスは、それより前を置き換える（シェルの cd と同じ）
+        path = cwd.joinpath(*(Path(d).expanduser() for d in base_dirs), Path(raw).expanduser()).resolve()
+        if is_instruction_file(path, skill_and_agent_dirs, projects_dir):
             last_seen[str(path)] = order
     return sorted(last_seen, key=last_seen.__getitem__, reverse=True)
 
 
 def paths_in_transcript(transcript: Path):
-    """Claude の Read・Edit・Write の file_path と、Bash のコマンドに現れたパスを、記録の順に返す。"""
+    """Claude の Read・Edit・Write の file_path と、Bash のコマンドに現れたパスを、それを解く起点のディレクトリの並び（記録のその行の作業ディレクトリと、同じコマンドの中で前にある cd の先）と組にして、記録の順に返す。"""
     with transcript.open(encoding="utf-8") as lines:
         for line in lines:
             if '"tool_use"' not in line:
@@ -67,22 +89,34 @@ def paths_in_transcript(transcript: Path):
                 continue
             if entry.get("type") != "assistant":
                 continue
+            base_dirs = [entry["cwd"]] if entry.get("cwd") else []
             for block in entry.get("message", {}).get("content") or []:
                 if not isinstance(block, dict) or block.get("type") != "tool_use":
                     continue
                 tool_input = block.get("input") or {}
                 if block.get("name") in ("Read", "Edit", "Write"):
-                    yield tool_input.get("file_path", "")
+                    yield tool_input.get("file_path", ""), base_dirs
                 elif block.get("name") == "Bash":
-                    yield from PATH_IN_COMMAND.findall(tool_input.get("command", ""))
+                    command = tool_input.get("command", "")
+                    for raw in PATH_IN_COMMAND.findall(command):
+                        yield raw, base_dirs
+                    for match in RELATIVE_MD_IN_COMMAND.finditer(command):
+                        yield match.group(), base_dirs + cd_targets_before(command, match.start())
 
 
-def is_instruction_file(path: Path, skill_dirs: set[Path], projects_dir: Path) -> bool:
+def cd_targets_before(command: str, end: int) -> list[str]:
+    """command の end より前にある cd の先を、書かれた順に返す（引数の無い cd は ~）。"""
+    # 変数や cd - の先は展開せず、書かれたまま返す。辿った先は無いディレクトリになり、その後の相対パスは載らない。
+    # その cd を飛ばして cd の前の作業ディレクトリで解くと、そこにある同じ相対パスの別のファイルを載せることがある
+    return [(cd.group(1) or "~").strip("'\"") for cd in CD_IN_COMMAND.finditer(command, 0, end)]
+
+
+def is_instruction_file(path: Path, skill_and_agent_dirs: set[Path], projects_dir: Path) -> bool:
     if path.suffix != ".md" or not path.is_file():
         return False
-    in_skill = any(path.is_relative_to(d) for d in skill_dirs)
+    in_skill_or_agent = any(path.is_relative_to(d) for d in skill_and_agent_dirs)
     in_memory = path.parent.name == "memory" and path.parent.parent.parent == projects_dir and path.name != "MEMORY.md"
-    return in_skill or in_memory
+    return in_skill_or_agent or in_memory
 
 
 if __name__ == "__main__":

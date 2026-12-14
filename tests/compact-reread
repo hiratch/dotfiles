@@ -1,5 +1,5 @@
 #!/bin/zsh
-# compact-reread（圧縮の後に、圧縮の前に触れていたスキルと案件メモリのファイルを示す hook）の契約のテスト。
+# compact-reread（圧縮の後に、圧縮の前に触れていたスキル・担当の本文・案件メモリのファイルを示す hook）の契約のテスト。
 # 使い方: tests/compact-reread [dotfiles の作業ツリー（既定はこのスクリプトのあるリポジトリ）]
 # 一時のディレクトリを HOME にして、作り物の会話の記録だけを読ませる。本物の会話の記録は読まない。要るもの: zsh、python3。
 WT=${1:-${0:A:h:h}}
@@ -11,39 +11,43 @@ pass=0; fail=0
 ok() { pass=$((pass+1)); echo "PASS $1"; }
 ng() { fail=$((fail+1)); echo "FAIL $1"; }
 
-# 一時の HOME に、dotfiles の実体と ~/.claude/skills のリンク、案件メモリ、worktree の写し、範囲の外のファイルを置く
+# 一時の HOME に、dotfiles の実体と、~/.claude/skills・~/.claude/agents のリンク、案件メモリ、worktree の写し、示す場所の外のファイルを置く
 H=$T/home
-mkdir -p $H/dotfiles/.claude/skills/flow/references $H/dotfiles/.claude/skills/flow/scripts \
+mkdir -p $H/dotfiles/.claude/skills/flow/references $H/dotfiles/.claude/skills/flow/scripts $H/dotfiles/.claude/agents \
   $H/.claude/projects/-proj/memory $H/wt/.claude/skills/flow/references $H/other/memory
 ln -s $H/dotfiles/.claude/skills $H/.claude/skills
+ln -s $H/dotfiles/.claude/agents $H/.claude/agents
 for f in dotfiles/.claude/skills/flow/SKILL.md dotfiles/.claude/skills/flow/references/compare.md \
-  dotfiles/.claude/skills/flow/scripts/tool .claude/projects/-proj/memory/MEMORY.md \
-  .claude/projects/-proj/memory/handoff.md wt/.claude/skills/flow/references/compare.md notes.md \
-  dotfiles/.claude/skills/flow/references/grep-only.md other/memory/x.md; do
+  dotfiles/.claude/skills/flow/references/grep-only.md dotfiles/.claude/skills/flow/scripts/tool \
+  dotfiles/.claude/agents/dev.md .claude/projects/-proj/memory/MEMORY.md .claude/projects/-proj/memory/handoff.md \
+  wt/.claude/skills/flow/references/compare.md other/memory/x.md notes.md; do
   print x > $H/$f
 done
 R=${H:A}  # 実体のパス（macOS の一時のディレクトリはリンクの下にある）
 
-# 会話の記録を作る。引数は <ファイル> と、<道具>=<入力> の並び（Read・Edit・Write は file_path、Bash は command）。
+# 会話の記録を作る。引数は <ファイル>、<各行の作業ディレクトリの既定>、<道具>[@<その行の作業ディレクトリ>]=<入力> の並び
+# （Read・Edit・Write は file_path、Grep は path、Bash は command）。
 # broken は書きかけの最後の行
 cat > $T/mk.py <<'EOF'
 import json, sys
 out = []
-for i, spec in enumerate(sys.argv[2:]):
+for i, spec in enumerate(sys.argv[3:]):
     if spec == "broken":
         out.append('{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_pa')
         continue
     tool, arg = spec.split("=", 1)
+    tool, _, cwd = tool.partition("@")
     key = "file_path" if tool in ("Read", "Edit", "Write") else "path" if tool == "Grep" else "command"
     block = {"type": "tool_use", "id": f"t{i}", "name": tool, "input": {key: arg}}
-    out.append(json.dumps({"type": "assistant", "uuid": f"u{i}", "message": {"content": [block]}}, ensure_ascii=False))
+    entry = {"type": "assistant", "uuid": f"u{i}", "cwd": cwd or sys.argv[2], "message": {"content": [block]}}
+    out.append(json.dumps(entry, ensure_ascii=False))
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     f.write("\n".join(out) + "\n")
 EOF
-# hook を走らせる。$1 は作業ディレクトリ、残りは記録の並び。出力を $T/out に置く
+# hook を走らせる。$1 は作業ディレクトリ（hook の入力と、記録の各行の既定）、残りは記録の並び。出力を $T/out に置く
 run() {
   local cwd=$1; shift
-  python3 $T/mk.py $T/transcript.jsonl "$@"
+  python3 $T/mk.py $T/transcript.jsonl $cwd "$@"
   print -r -- "{\"transcript_path\": \"$T/transcript.jsonl\", \"cwd\": \"$cwd\", \"source\": \"compact\", \"hook_event_name\": \"SessionStart\", \"session_id\": \"s\"}" \
     | HOME=$H $HOOK > $T/out 2> $T/err
   code=$?
@@ -67,8 +71,9 @@ TRANSCRIPT=(
 run $H/dotfiles $TRANSCRIPT
 # 書きかけの行（最後の行）があっても止まらない
 if (( code == 0 )) && [[ ! -s $T/err ]]; then ok "書きかけの行があっても止まらない"; else ng "書きかけの行があっても止まらない"; cat $T/err; fi
-# 示すのは、Read と Bash で触れた、効いているスキルと案件メモリの .md だけ。
-# MEMORY.md、効いていないスキルの写し（worktree）、範囲の外（~/.claude/projects の外の memory/ を含む）、消えたファイル、.md でないもの（スクリプト）、Grep の道具で触れただけのものは示さない
+# この記録（Read・Bash・Grep の道具）から示すのは、スキルのディレクトリ（~/.claude/skills と作業ディレクトリの .claude/skills）と案件メモリの .md だけ。
+# MEMORY.md、作業ディレクトリでない worktree のスキルの写し、示す場所の外（~/.claude/projects の外の memory/ を含む）、消えたファイル、
+# .md でないもの（スクリプト）、Grep の道具で触れただけのものは示さない
 expected="$R/.claude/projects/-proj/memory/handoff.md
 $R/dotfiles/.claude/skills/flow/SKILL.md
 $R/dotfiles/.claude/skills/flow/references/compare.md"
@@ -91,10 +96,43 @@ $R/dotfiles/.claude/skills/flow/SKILL.md"
 if [[ $(listed | LC_ALL=C sort) == $written ]]; then ok "Edit と Write の道具で書いたファイルも示す"
 else ng "Edit と Write の道具で書いたファイルも示す"; cat $T/out $T/err; fi
 
-# 作業ディレクトリのスキルは、その作業ディレクトリで動いているときに効いているので示す
+# 作業ディレクトリの .claude/skills の下も示す（同じ名前のスキルが ~/.claude/skills にもあれば、そちらが効くが、見分けない）
 run $H/wt $TRANSCRIPT
 if listed | grep -qx "$R/wt/.claude/skills/flow/references/compare.md"; then ok "作業ディレクトリの .claude/skills の下のファイルを示す"
 else ng "作業ディレクトリの .claude/skills の下のファイルを示す"; cat $T/out $T/err; fi
+
+# ファイルとして読んだ担当の本文（~/.claude/agents の下）は、圧縮の後に文脈に戻らないので示す
+run $H/dotfiles "Read=~/.claude/agents/dev.md"
+if [[ $(listed) == "$R/dotfiles/.claude/agents/dev.md" ]]; then ok "担当の本文を示す"
+else ng "担当の本文を示す"; cat $T/out $T/err; fi
+
+# Bash のコマンドの相対パスは、hook が受け取った作業ディレクトリではなく、記録のその行の作業ディレクトリ（前のコマンドの cd の後）で解く。
+# 親を辿る形（../）と、オプションの値として書く形（--file=）も拾う
+run $H/dotfiles "Bash@$H/dotfiles/.claude/skills/flow=cat references/compare.md" "Bash@$H/dotfiles/.claude/skills/flow/scripts=tool --file=../SKILL.md"
+relative="$R/dotfiles/.claude/skills/flow/SKILL.md
+$R/dotfiles/.claude/skills/flow/references/compare.md"
+if [[ $(listed | LC_ALL=C sort) == $relative ]]; then ok "相対パスを、記録のその行の作業ディレクトリで解いて示す"
+else ng "相対パスを、記録のその行の作業ディレクトリで解いて示す"; cat $T/out $T/err; fi
+
+# 同じコマンドの中で前に cd があれば、相対パスはその先で解く（絶対パスへの cd、引用符で囲んだ先、重ねた cd、引数の無い cd〔ホーム〕）。
+# 後にある cd は辿らない。cd の前の作業ディレクトリにある同じ相対パスのファイル（flow/references/compare.md）は、読んだものではないので示さない。
+# cd で始まる語・終わる語（cdk、abcd）は cd ではない
+run $H/dotfiles "Bash@$H/dotfiles/.claude/skills/flow=cd ~/.claude/projects/-proj/memory && cat handoff.md && cd .." \
+  "Bash@$H/dotfiles/.claude/skills/flow=cd $H/wt/.claude/skills/flow && cat references/compare.md" \
+  "Bash@$H/other=cd '../dotfiles'; cd .claude/agents && cat dev.md" \
+  "Bash@$H/other=cd && cat dotfiles/.claude/skills/flow/SKILL.md" \
+  "Bash@$H/dotfiles/.claude/skills/flow/references=cdk synth; echo abcd .. && cat grep-only.md"
+after_cd="$R/.claude/projects/-proj/memory/handoff.md
+$R/dotfiles/.claude/agents/dev.md
+$R/dotfiles/.claude/skills/flow/SKILL.md
+$R/dotfiles/.claude/skills/flow/references/grep-only.md"
+if [[ $(listed | LC_ALL=C sort) == $after_cd ]]; then ok "同じコマンドの中の cd の後の相対パスを、cd の先で解いて示す"
+else ng "同じコマンドの中の cd の後の相対パスを、cd の先で解いて示す"; cat $T/out $T/err; fi
+
+# cd の先が変数や cd - で分からなくても、その cd を飛ばして cd の前の作業ディレクトリで解かない（そこにある同じ相対パスのファイルは、読んだものとは限らない）
+run $H/dotfiles "Bash@$H/dotfiles/.claude/skills/flow=cd \"\$D\" && cat references/compare.md" "Bash@$H/dotfiles/.claude/skills/flow=cd - && cat SKILL.md"
+if (( code == 0 )) && [[ ! -s $T/out && ! -s $T/err ]]; then ok "cd の先が分からなければ、その後の相対パスは示さない"
+else ng "cd の先が分からなければ、その後の相対パスは示さない"; cat $T/out $T/err; fi
 
 # 示すものが無ければ、何も書かない（圧縮の後の文脈に何も足さない）
 run $H/dotfiles "Read=$H/.claude/projects/-proj/memory/MEMORY.md" "Bash=cat $H/notes.md"
