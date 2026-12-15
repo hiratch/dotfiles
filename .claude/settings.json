@@ -94,6 +94,17 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/compact-reread"
+          }
+        ]
+      }
     ]
   },
   "attribution": {

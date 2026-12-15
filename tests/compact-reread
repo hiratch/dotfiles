@@ -1,0 +1,171 @@
+#!/bin/zsh
+# compact-reread（圧縮の後に、圧縮の前に触れていたスキル・担当の本文・案件メモリのファイルを示す hook）の契約のテスト。
+# 使い方: tests/compact-reread [dotfiles の作業ツリー（既定はこのスクリプトのあるリポジトリ）]
+# 一時のディレクトリを HOME にして、作り物の会話の記録だけを読ませる。本物の会話の記録は読まない。要るもの: zsh、python3。
+WT=${1:-${0:A:h:h}}
+HOOK=$WT/.claude/hooks/compact-reread
+T=$(mktemp -d)
+trap 'rm -rf $T' EXIT
+trap 'exit 130' INT TERM HUP
+pass=0; fail=0
+ok() { pass=$((pass+1)); echo "PASS $1"; }
+ng() { fail=$((fail+1)); echo "FAIL $1"; }
+
+# 一時の HOME に、dotfiles の実体と、~/.claude/skills・~/.claude/agents のリンク、案件メモリ、worktree の写し、示す場所の外のファイルを置く
+H=$T/home
+mkdir -p $H/dotfiles/.claude/skills/flow/references $H/dotfiles/.claude/skills/flow/scripts $H/dotfiles/.claude/agents \
+  $H/.claude/projects/-proj/memory/drafts $H/wt/.claude/skills/flow/references $H/wt/.claude/agents $H/other/memory $H/other/skills
+ln -s $H/dotfiles/.claude/skills $H/.claude/skills
+ln -s $H/dotfiles/.claude/agents $H/.claude/agents
+for f in dotfiles/.claude/skills/flow/SKILL.md dotfiles/.claude/skills/flow/references/compare.md \
+  dotfiles/.claude/skills/flow/references/grep-only.md dotfiles/.claude/skills/flow/scripts/tool \
+  dotfiles/.claude/agents/dev.md .claude/projects/-proj/memory/MEMORY.md .claude/projects/-proj/memory/handoff.md \
+  .claude/projects/-proj/memory/drafts/d.md wt/.claude/skills/flow/references/compare.md wt/.claude/agents/dev.md other/memory/x.md other/skills/y.md notes.md; do
+  print x > $H/$f
+done
+R=${H:A}  # 実体のパス（macOS の一時のディレクトリはリンクの下にある）
+
+# 会話の記録を作る。引数は <ファイル>、<各行の作業ディレクトリの既定>、<道具>[@<その行の作業ディレクトリ>]=<入力> の並び（Read・Edit・Write は file_path、Grep は path、Bash は command）。
+# broken は書きかけの最後の行（多バイト文字の途中で切れている）、nul は NUL 文字を含む Bash のコマンド（zsh の引数では渡せないため）、compact は圧縮の境目（本物の記録と同じく、境目の行と要約の行）
+cat > $T/mk.py <<'EOF'
+import json, sys
+out = []
+for i, spec in enumerate(sys.argv[3:]):
+    if spec == "broken":
+        out.append('{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/読'.encode()[:-2])
+        continue
+    if spec == "compact":
+        out.append(json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": f"u{i}", "content": "Conversation compacted"}).encode())
+        out.append(json.dumps({"type": "user", "isCompactSummary": True, "uuid": f"s{i}", "message": {"role": "user", "content": "要約"}}, ensure_ascii=False).encode())
+        continue
+    if spec == "nul":
+        spec = "Bash=cat /tmp/x\0y.md"
+    tool, arg = spec.split("=", 1)
+    tool, _, cwd = tool.partition("@")
+    key = "file_path" if tool in ("Read", "Edit", "Write") else "path" if tool == "Grep" else "command"
+    block = {"type": "tool_use", "id": f"t{i}", "name": tool, "input": {key: arg}}
+    entry = {"type": "assistant", "uuid": f"u{i}", "cwd": cwd or sys.argv[2], "message": {"content": [block]}}
+    out.append(json.dumps(entry, ensure_ascii=False).encode())
+with open(sys.argv[1], "wb") as f:
+    f.write(b"\n".join(out) + b"\n")
+EOF
+# hook を走らせる。$1 は作業ディレクトリ（hook の入力と、記録の各行の既定）、残りは記録の並び。出力を $T/out に置く
+run() {
+  local cwd=$1; shift
+  python3 $T/mk.py $T/transcript.jsonl $cwd "$@"
+  print -r -- "{\"transcript_path\": \"$T/transcript.jsonl\", \"cwd\": \"$cwd\", \"source\": \"compact\", \"hook_event_name\": \"SessionStart\", \"session_id\": \"s\"}" \
+    | HOME=$H $HOOK > $T/out 2> $T/err
+  code=$?
+}
+# 一覧の行（"- " で始まる行）だけを取り出す
+listed() { sed -n 's/^- //p' $T/out }
+
+TRANSCRIPT=(
+  "Read=~/.claude/skills/flow/references/compare.md"
+  "Bash=tail -n 5 ~/.claude/projects/-proj/memory/handoff.md"
+  "Read=$H/.claude/projects/-proj/memory/MEMORY.md"
+  "Bash=diff $H/wt/.claude/skills/flow/references/compare.md $H/notes.md"
+  "Bash=$H/.claude/skills/flow/scripts/tool --x; cat $H/.claude/skills/flow/references/gone.md"
+  "Bash=cat $H/dotfiles/.claude/skills/flow/SKILL.md"
+  "Read=$H/dotfiles/.claude/skills/flow/references/compare.md"
+  "Read=$H/other/memory/x.md"
+  "Read=$H/other/skills/y.md"
+  "Read=$H/.claude/projects/-proj/memory/drafts/d.md"
+  "Grep=$H/dotfiles/.claude/skills/flow/references/grep-only.md"
+  broken
+)
+
+run $H/dotfiles $TRANSCRIPT
+# 書きかけの行（最後の行）があっても止まらない
+if (( code == 0 )) && [[ ! -s $T/err ]]; then ok "書きかけの行があっても止まらない"; else ng "書きかけの行があっても止まらない"; cat $T/err; fi
+# この記録（Read・Bash・Grep の道具）から示すのは、パスに .claude/skills/ を含む .md（作業ディレクトリでない worktree の写しも示す）と、案件メモリの直下の .md だけ。
+# MEMORY.md、案件メモリの下の階層（memory/drafts/）、それ以外の場所（.claude の外の skills/、~/.claude/projects の外の memory/ を含む）、消えたファイル、.md でないもの（スクリプト）、Grep の道具で触れただけのものは示さない
+expected="$R/.claude/projects/-proj/memory/handoff.md
+$R/dotfiles/.claude/skills/flow/SKILL.md
+$R/dotfiles/.claude/skills/flow/references/compare.md
+$R/wt/.claude/skills/flow/references/compare.md"
+if [[ $(listed | LC_ALL=C sort -u) == $expected ]]; then ok "示すファイルだけを示す"
+else ng "示すファイルだけを示す"; print -r -- "--- 期待"; print -r -- $expected; print -r -- "--- 実際"; cat $T/out $T/err; fi
+# ~/.claude のリンクと実体の 2 つのパスで触れたファイルは、実体のパスの 1 行にまとめる
+if [[ -z $(listed | sort | uniq -d) ]] && ! listed | grep -q "^$H/.claude/skills/"; then ok "同じファイルを実体のパスの 1 行にまとめる"
+else ng "同じファイルを実体のパスの 1 行にまとめる"; cat $T/out; fi
+# 新しく触れたものを上に置く（compare.md は最初と最後に触れたので、最後の位置で数える）
+order="$R/dotfiles/.claude/skills/flow/references/compare.md
+$R/dotfiles/.claude/skills/flow/SKILL.md
+$R/wt/.claude/skills/flow/references/compare.md
+$R/.claude/projects/-proj/memory/handoff.md"
+if [[ $(listed) == $order ]]; then ok "新しく触れた順に並べる"; else ng "新しく触れた順に並べる"; cat $T/out; fi
+# 一覧の最初の文で、載せる場所を名指す（載らない場所のファイルを、触れていなかったと読ませないため）。あわせて、読み直す指示を添える
+if head -n 1 $T/out | grep -q 'スキル・担当の本文・案件メモリ' && grep -q '読み直す' $T/out; then ok "一覧の最初の文で載せる場所を名指し、読み直す指示を添える"
+else ng "一覧の最初の文で載せる場所を名指し、読み直す指示を添える"; cat $T/out; fi
+
+# Edit と Write の道具で書いたファイルも、圧縮の後に中身が文脈に無いのは同じなので示す
+run $H/dotfiles "Write=$H/.claude/projects/-proj/memory/handoff.md" "Edit=$H/dotfiles/.claude/skills/flow/SKILL.md"
+written="$R/.claude/projects/-proj/memory/handoff.md
+$R/dotfiles/.claude/skills/flow/SKILL.md"
+if [[ $(listed | LC_ALL=C sort) == $written ]]; then ok "Edit と Write の道具で書いたファイルも示す"
+else ng "Edit と Write の道具で書いたファイルも示す"; cat $T/out $T/err; fi
+
+# 圧縮のたびに、記録の全体から拾い直す（前の圧縮の後に足した一覧も、次の圧縮で要約に畳まれるため）。圧縮の境目より前に触れたファイルも示す
+run $H/dotfiles "Read=$H/dotfiles/.claude/skills/flow/SKILL.md" compact "Read=$H/.claude/projects/-proj/memory/handoff.md"
+across="$R/.claude/projects/-proj/memory/handoff.md
+$R/dotfiles/.claude/skills/flow/SKILL.md"
+if [[ $(listed) == $across ]]; then ok "圧縮の境目より前に触れたファイルも示す"
+else ng "圧縮の境目より前に触れたファイルも示す"; cat $T/out $T/err; fi
+
+# ファイルとして読んだ担当の本文（パスに .claude/agents/ を含む .md）は、圧縮の後に文脈に戻らないので示す。~/.claude/agents の下でも、worktree の写しでも示す
+run $H/dotfiles "Read=~/.claude/agents/dev.md" "Read=$H/wt/.claude/agents/dev.md"
+agents="$R/dotfiles/.claude/agents/dev.md
+$R/wt/.claude/agents/dev.md"
+if [[ $(listed | LC_ALL=C sort) == $agents ]]; then ok "担当の本文を示す"
+else ng "担当の本文を示す"; cat $T/out $T/err; fi
+
+# Bash のコマンドの相対パスは、hook が受け取った作業ディレクトリではなく、記録のその行の作業ディレクトリ（前のコマンドの cd の後）で解く。
+# 親を辿る形（../）と、オプションの値として書く形（--file=）も拾う
+run $H/dotfiles "Bash@$H/dotfiles/.claude/skills/flow=cat references/compare.md" "Bash@$H/dotfiles/.claude/skills/flow/scripts=tool --file=../SKILL.md"
+relative="$R/dotfiles/.claude/skills/flow/SKILL.md
+$R/dotfiles/.claude/skills/flow/references/compare.md"
+if [[ $(listed | LC_ALL=C sort) == $relative ]]; then ok "相対パスを、記録のその行の作業ディレクトリで解いて示す"
+else ng "相対パスを、記録のその行の作業ディレクトリで解いて示す"; cat $T/out $T/err; fi
+
+# 同じコマンドの中で前に cd があれば、相対パスはその先で解く（絶対パスへの cd、引用符で囲んだ先、重ねた cd、引数の無い cd〔ホーム〕、改行の後の cd）。
+# 後にある cd は辿らない。cd の前の作業ディレクトリにある同じ相対パスのファイル（dotfiles の flow/references/compare.md）は、読んだものではないので示さない。
+# cd で始まる語・終わる語（cdk、abcd）は cd ではない
+run $H/dotfiles "Bash@$H/dotfiles/.claude/skills/flow=cd ~/.claude/projects/-proj/memory && cat handoff.md && cd .." \
+  "Bash@$H/dotfiles/.claude/skills/flow=cd $H/wt/.claude/skills/flow && cat references/compare.md" \
+  "Bash@$H/other=cd '../dotfiles'; cd .claude/agents && cat dev.md" \
+  "Bash@$H/other=cd && cat dotfiles/.claude/skills/flow/SKILL.md" \
+  "Bash@$H/other=echo x"$'\n'"cd $H/wt/.claude/agents && cat dev.md" \
+  "Bash@$H/dotfiles/.claude/skills/flow/references=cdk synth; echo abcd .. && cat grep-only.md"
+after_cd="$R/.claude/projects/-proj/memory/handoff.md
+$R/dotfiles/.claude/agents/dev.md
+$R/dotfiles/.claude/skills/flow/SKILL.md
+$R/dotfiles/.claude/skills/flow/references/grep-only.md
+$R/wt/.claude/agents/dev.md
+$R/wt/.claude/skills/flow/references/compare.md"
+if [[ $(listed | LC_ALL=C sort) == $after_cd ]]; then ok "同じコマンドの中の cd の後の相対パスを、cd の先で解いて示す"
+else ng "同じコマンドの中の cd の後の相対パスを、cd の先で解いて示す"; cat $T/out $T/err; fi
+
+# cd の先が変数や cd - で分からなくても、その cd を飛ばして cd の前の作業ディレクトリで解かない（そこにある同じ相対パスのファイルは、読んだものとは限らない）
+run $H/dotfiles "Bash@$H/dotfiles/.claude/skills/flow=cd \"\$D\" && cat references/compare.md" "Bash@$H/dotfiles/.claude/skills/flow=cd - && cat SKILL.md"
+if (( code == 0 )) && [[ ! -s $T/out && ! -s $T/err ]]; then ok "cd の先が分からなければ、その後の相対パスは示さない"
+else ng "cd の先が分からなければ、その後の相対パスは示さない"; cat $T/out $T/err; fi
+
+# パスとして解けない文字列（~user の形、NUL 文字を含むもの、長すぎる名前〔python 3.9 では、ファイルかを確かめるときに例外になる〕）が記録にあっても止まらず、ほかのファイルは示す
+run $H/dotfiles "Read=~nosuchuser-compact-reread/x.md" nul "Read=$H/${(l:300::a:)}.md" "Read=$H/dotfiles/.claude/skills/flow/SKILL.md"
+if (( code == 0 )) && [[ ! -s $T/err && $(listed) == "$R/dotfiles/.claude/skills/flow/SKILL.md" ]]; then ok "解けないパスがあっても止まらず、ほかのファイルは示す"
+else ng "解けないパスがあっても止まらず、ほかのファイルは示す"; cat $T/out $T/err; fi
+
+# 示すものが無ければ、何も書かない（圧縮の後の文脈に何も足さない）
+run $H/dotfiles "Read=$H/.claude/projects/-proj/memory/MEMORY.md" "Bash=cat $H/notes.md"
+if [[ ! -s $T/out && ! -s $T/err ]]; then ok "示すものが無ければ何も書かない"; else ng "示すものが無ければ何も書かない"; cat $T/out $T/err; fi
+
+# 会話の記録がまだ無ければ（分けた直後の圧縮）、止まらずに何も書かない
+print -r -- "{\"transcript_path\": \"$T/missing.jsonl\", \"cwd\": \"$H/dotfiles\", \"source\": \"compact\", \"hook_event_name\": \"SessionStart\", \"session_id\": \"s\"}" \
+  | HOME=$H $HOOK > $T/out 2> $T/err
+code=$?
+if (( code == 0 )) && [[ ! -s $T/out && ! -s $T/err ]]; then ok "会話の記録がまだ無ければ、止まらずに何も書かない"
+else ng "会話の記録がまだ無ければ、止まらずに何も書かない"; cat $T/out $T/err; fi
+
+echo "passed $pass, failed $fail"
+(( fail == 0 ))

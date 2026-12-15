@@ -1,10 +1,16 @@
 #!/bin/zsh
 # PreCompact の hook: 標準出力が会話の要約への指示として使われる（Claude Code の hooks の文書）。
-# 要約の約束の一覧で、Claude の判断がユーザーの指示として受け継がれないようにする。
+# 要約に残す約束・決定・直されたことで、Claude の判断がユーザーの指示として受け継がれないようにする。直されたことには、置き換えた中身の出どころを付けさせる。
+# 会話の中でだけ決まったことと直されたことは、圧縮の後は要約にしか残らないので、決まったことは何を約束するか（期限や期間を含む）と決めた日付まで、直されたことは何を何に直したかまで残させる。
+# 話題だけが残ると、決まったことを当てる場面で中身を取り違え、直されたことが残らないと、直された判断をもう一度使う。期限が落ちると、圧縮の後に期限は無いと言い切ることがある（観測・2026-12）。決めた日付は、日付付きの記録と食い違ったときに、どちらが新しいかを見分けるために残させる。
+# 会話から分からないもの（出どころ、日付など）は、推測で埋めさせず、分からないと書かせる。圧縮の後の Claude は、推測で埋めたものを事実として読むため。
 cat <<'MSG'
-In the summary, wherever you list constraints, rules, promises, or decisions to keep, mark each item with where it came from:
+In the summary, wherever you list constraints, rules, promises, decisions, or corrections to keep, mark each item with where it came from (for a correction, where what replaced it came from):
 - (user) an instruction the user gave, with where they said it;
 - (agreed) a proposal from Claude that the user explicitly agreed to as that specific item, with where;
 - (Claude) Claude's own judgment or choice, including anything the user left for Claude to decide.
-Never list Claude's own judgment as if the user had instructed it. If you cannot tell where an item came from, mark it (source unknown) instead of guessing.
+Never list Claude's own judgment as if the user had instructed it.
+For each constraint, rule, promise, or decision, also state what it commits to in concrete terms (what must or must not happen, and by when if there is a deadline or period, not only its topic) and the date it was made.
+Under a separate heading, list every correction made in this conversation: a judgment, claim, plan, or record that the user corrected, or that Claude found wrong and reported. For each, give what was wrong, what replaced it, the date, and where the correction is recorded, if anywhere. Keep these even when the corrected work looks finished, so that the corrected judgment is not used again.
+For anything above you cannot tell from the conversation, write (source unknown), (date unknown), or the like instead of guessing.
 MSG
