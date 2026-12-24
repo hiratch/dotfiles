@@ -1,0 +1,150 @@
+#!/bin/zsh
+# .byobu/.tmux.conf と .byobu/save-state（byobu のウィンドウの状態を保存し、新しく起動したときに復元する）の契約のテスト。
+# 使い方: tests/byobu-save-state [dotfiles の作業ツリー（既定はこのスクリプトのあるリポジトリ）]
+# 一時のディレクトリを HOME とソケットの置き場にした byobu を動かす。使っている byobu には触れない。claude は、記録のファイルを書いて待つだけの代役。
+# 要るもの: zsh、python3、tmux、byobu。
+WT=${1:-${0:A:h:h}}
+T=$(mktemp -d); T=${T:A}
+H=$T/home
+SAVED=$H/.byobu/saved-state
+pass=0; fail=0
+ok() { pass=$((pass+1)); echo "PASS $1"; }
+ng() { fail=$((fail+1)); echo "FAIL $1"; }
+check() { if [[ $2 == $3 ]]; then ok $1; else ng "$1"; print -r -- "  期待: ${(q+)3}"; print -r -- "  実際: ${(q+)2}"; fi; }
+
+mkdir -p $H/dotfiles $H/.byobu $T/bin $T/sock "$H/dir with space" $H/same $H/a#Sb
+cp -R $WT/.byobu $H/dotfiles/.byobu
+touch $H/.zshrc
+# 使う設定を選ぶ。5 分ごとの保存は、待たずに確かめられるように 2 秒ごとにしたものを別に使う
+use_conf() { ln -sfn $1 $H/.byobu/.tmux.conf }
+sed 's/sleep 300/sleep 2/' $WT/.byobu/.tmux.conf > $T/fast.conf
+: > $T/empty.conf
+use_conf $H/dotfiles/.byobu/.tmux.conf
+cat > $T/bin/claude <<'STUB'
+#!/bin/bash
+id=$2; [ "$1" = --resume ] || id=$(uuidgen)
+mkdir -p "$HOME/.claude/sessions"
+echo "{\"pid\": $$, \"sessionId\": \"$id\"}" > "$HOME/.claude/sessions/$$.json"
+exec -a claude sleep 100000
+STUB
+chmod +x $T/bin/claude
+# 端末の代わり: 疑似端末の上でコマンド（byobu など）を動かす
+cat > $T/terminal.py <<'PY'
+import fcntl, os, pty, struct, sys, termios
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+try:
+    while os.read(fd, 65536):
+        pass
+except OSError:
+    pass
+PY
+E=(env -i HOME=$H PATH=$T/bin:$PATH SHELL=/bin/zsh TERM=xterm-256color LANG=ja_JP.UTF-8 TMUX_TMPDIR=$T/sock)
+tm() { $E tmux "$@" 2>/dev/null }
+terminal() { ( cd $H; exec $E python3 $T/terminal.py "$@" ) > /dev/null 2>&1 &! ; wait_until '[[ -n $(tm list-clients) ]]'; sleep 2 }
+# byobu の F5（設定の読み直し）
+reload() { tm source-file "$(tm show-environment -g BYOBU_PREFIX | cut -d= -f2)/share/byobu/profiles/tmuxrc"; sleep 1 }
+windows() { tm list-windows | grep -c . }
+wait_until() { repeat 100; do eval $1 && return 0; sleep 0.1; done; return 1 }
+saves() { print -l $SAVED/2*(N) | grep -c . }
+# このサーバーの下で動く、5 分ごとの保存の数
+loops() { ps -axo ppid=,args= | awk -v s="$(tm display -p '#{pid}')" '$1 == s && /while sleep 300/' | grep -c . }
+# サーバーと、その下のすべてのプロセスを、後片付けの機会を与えずに止める
+crash() {
+  local pid=$(tm display -p '#{pid}') tree more
+  tree=($pid)
+  while true; do
+    more=($(ps -axo pid=,ppid= | awk -v t=" $tree " 'index(t, " "$2" ") && !index(t, " "$1" ") {print $1}'))
+    (( $#more )) || break
+    tree+=($more)
+  done
+  kill -9 $tree 2>/dev/null; sleep 0.5
+}
+trap 'crash 2>/dev/null; rm -rf $T' EXIT
+trap 'exit 130' INT TERM HUP
+# 会話の ID とともに、利用者に見えるウィンドウの状態を並べる
+state() {
+  local s=$(tm display -p '#{session_name}') line pid f
+  tm list-panes -s -t $s -F $'#{pane_pid}\t#{window_index}\t#{?automatic-rename,(自動),#{window_name}}\t#{window_active}\t#{pane_index}\t#{pane_current_path}\t#{pane_width}x#{pane_height}' | while read -r line; do
+    pid=${line%%$'\t'*}
+    f=$(pgrep -P $pid 2>/dev/null | head -1)
+    print -r -- "${line#*$'\t'}"$'\t'"$(sed -n 's/.*"sessionId": "\([^"]*\)".*/\1/p' $H/.claude/sessions/${f:-none}.json 2>/dev/null)"
+  done
+}
+
+# 保存がまだ無いとき
+terminal byobu
+check "保存がまだ無ければ、いつもどおりウィンドウ 1 つで起動する" "$(tm list-windows -F '#{window_name}')" -
+pane=$(tm display -p '#{pane_id}'); tm detach-client; wait_until '(( $(saves) == 1 ))'; terminal tmux attach
+check "ウィンドウ 1 つのままつなぎ直しても、開いているウィンドウを置き換えない" "$(tm list-panes -a -F '#{pane_id}')" $pane
+
+# いろいろなウィンドウを作る
+tm new-window -n 'PR ##S #713' -c "$H/dir with space"
+tm new-window -n 会話1 -c $H/same; tm send-keys claude Enter
+tm new-window -n 会話2 -c $H/same; tm send-keys claude Enter
+tm new-window -c "$H/a##Sb"
+tm new-window -n 分割 -c $H
+repeat 5; do tm split-window -c $H/same; tm select-layout tiled; done
+tm select-layout main-vertical
+tm new-window -n shell -c $H; tm send-keys "echo mark-\$((40+2)); sleep 5000" Enter
+tm select-window -t :3
+wait_until '[[ $(state | grep -cE "[0-9A-Fa-f-]{36}$") == 2 ]]' || ng "前提: 代役の claude が 2 つ起動する"
+sleep 1
+before=$(state)
+
+# 端末が離れたとき
+n=$(saves); tm detach-client; wait_until '(( $(saves) > n ))'
+check "detach すると保存する" $(saves) $((n+1))
+check "保存は自分だけが読める" "$(ls -ld $SAVED | cut -c1-10)" drwx------
+# つなぎ直し（byobu は、同じウィンドウを共有するセッションを作ってつなぐ）
+reload; terminal byobu; reload
+check "設定を読み直しても、つなぎ直しても復元しない" $(windows) 7
+sleep 1; mkdir $SAVED/.writing  # 途中で止められた保存の残り
+tm run-shell '~/dotfiles/.byobu/save-state'
+check "途中で止められた保存が残っていても、次の保存ができる" "$(ls -d $SAVED/.writing 2>/dev/null)" ""
+check "つなぎ直した状態で保存しても、ウィンドウが重ならない" "$(grep -c '^new-window' $SAVED/last/restore.tmux)" 7
+record=($H/.claude/sessions/*.json); mv $record[1] $T/record; echo broken > $record[1]; sleep 1
+tm run-shell '~/dotfiles/.byobu/save-state'
+check "会話の記録を読めないウィンドウは、シェルとして保存する" "$(grep -c '^new-window' $SAVED/last/restore.tmux) $(grep -c -- --resume $SAVED/last/restore.tmux)" "7 1"
+mv $T/record $record[1]
+check "設定を読み直しても、5 分ごとの保存は 1 つだけ動く" "$(loops)" 1
+sleep 1  # 版の名前は秒までなので、同じ秒の保存は 1 つの版になる
+n=$(saves); kill -HUP $(tm list-clients -F '#{client_pid}'); wait_until '(( $(saves) > n ))'
+check "端末が閉じられても保存する" $(saves) $((n+1))
+
+# 後片付けの機会なしに止まった後の起動
+crash; terminal byobu
+wait_until '[[ $(state | grep -cE "[0-9A-Fa-f-]{36}$") == 2 ]]'; sleep 1
+check "起動し直すと、ウィンドウの順・名前・ディレクトリ・分割・選択と会話が戻る" "$(state)" "$before"
+screen=$(tm capture-pane -p -S - -t :shell)
+check "シェルの最後の表示が戻る" "$(print -r -- $screen | grep -c '^mark-42$')" 1
+check "実行中だったコマンドが分かる" "$(print -r -- $screen | grep -c '実行中だったコマンド: sleep 5000')" 1
+
+tm source-file $SAVED/last/restore.tmux
+check "前の保存を、使っている byobu にウィンドウを足して開き直せる" $(windows) 14
+
+# 保存できないときと、古い保存
+crash
+$E $H/dotfiles/.byobu/save-state 2>/dev/null; rc=$?
+check "tmux を読めなければ、失敗で終わる" $rc 1
+check "tmux を読めなければ、前の保存を残す" "$(grep -c '^new-window' $SAVED/last/restore.tmux)" 7
+for i in {10..40}; do mkdir -p $SAVED/200001${i}T000000; done
+use_conf $T/fast.conf; terminal byobu; n=$(readlink $SAVED/last); wait_until '[[ $(readlink $SAVED/last) != $n ]]'
+check "端末がつながったままでも、時間がたてば保存する" "$([[ $(readlink $SAVED/last) > $n ]] && echo yes)" yes
+check "古い保存は 20 版まで残す" $(saves) 20
+
+
+# すでに使っている byobu への導入: 保存がある状態で、この設定なしで動いている byobu に読み込ませる
+for count in 1 2; do
+  crash; use_conf $T/empty.conf; terminal byobu; (( count == 2 )) && tm new-window
+  use_conf $H/dotfiles/.byobu/.tmux.conf; reload; panes=$(tm list-panes -s -F '#{pane_id}')
+  touch $T/mark; tm detach-client; wait_until '[[ $SAVED/last/restore.tmux -nt $T/mark ]]'
+  check "使っている byobu（ウィンドウ $count 個）に読み込ませると、次の detach から保存する" "$(grep -c '^new-window' $SAVED/last/restore.tmux)" $count
+  terminal byobu
+  check "使っている byobu（ウィンドウ $count 個）に読み込ませても、開いているウィンドウを変えない" "$(tm list-panes -s -F '#{pane_id}')" $panes
+done
+
+echo "結果: $pass passed, $fail failed"
+(( fail == 0 ))
