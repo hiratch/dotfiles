@@ -1,0 +1,49 @@
+#!/bin/zsh
+# role-agent-gate（担当のサブエージェントの起動と、ほかのセッションへの送信に確認を挟む hook）の契約のテスト。
+# 使い方: tests/role-agent-gate [dotfiles の作業ツリー（既定はこのスクリプトのあるリポジトリ）]
+# 一時のディレクトリを HOME にして、作り物の会話の記録だけを読ませる。本物の会話の記録は読まない。要るもの: zsh、python3。
+WT=${1:-${0:A:h:h}}
+T=$(mktemp -d)
+trap 'rm -rf $T' EXIT
+trap 'exit 130' INT TERM HUP
+pass=0; fail=0
+# 判定（確認か通す）が期待どおりかを見る。引数は <説明>、<期待>、<道具>、<道具の入力の JSON>、<会話の記録>
+check() {
+  local out=$(print -r -- "{\"tool_name\": \"$3\", \"tool_input\": $4, \"transcript_path\": \"$5\"}" | HOME=$T $WT/.claude/hooks/role-agent-gate 2>&1) got=通す
+  [[ -n $out ]] && got=$out
+  [[ $out == *'"permissionDecision": "ask"'* ]] && got=確認
+  if [[ $got == $2 ]]; then pass=$((pass+1)); echo "PASS $1"; else fail=$((fail+1)); echo "FAIL $1（期待 $2、実際 $got）"; fi
+}
+start() { print -r -- "{\"subagent_type\": \"$1\"}" }
+
+mkdir -p $T/.claude/agents $T/compare/subagents
+for role in Dev HR Research; do print -l -- --- "name: $role" --- > $T/.claude/agents/$role.md; done
+# 会話の記録を作る。引数は <名前>、<発言の文> の並び
+log() { python3 - $T/$1.jsonl "${@:2}" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    for text in sys.argv[2:]:
+        print(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}, ensure_ascii=False, separators=(",", ":")), file=f)
+PY
+}
+loaded() { print -r -- "Base directory for this skill: $T/.claude/skills/$1"$'\n\n'"# $1" }
+log plain こんにちは
+log compare こんにちは "$(loaded self-review-pr-compare)" 続けて
+log topdown "$(loaded self-review-pr-topdown)"
+log quoted "$(<$T/compare.jsonl)" "記録には次の行が残る"$'\n'"$(loaded self-review-pr-compare)"
+touch $T/compare/subagents/agent-abc123.jsonl
+
+check "担当の起動には確認を挟む" 確認 Agent "$(start Dev)" $T/plain.jsonl
+check "担当の代わりになる組み込みの Agent の起動にも確認を挟む" 確認 Agent "$(start general-purpose)" $T/plain.jsonl
+check "読み取りだけの組み込みの Agent は通す" 通す Agent "$(start Explore)" $T/plain.jsonl
+check "比べるスキルを使った会話では、開発担当の起動を通す" 通す Agent "$(start Dev)" $T/compare.jsonl
+check "比べるスキルを使った会話では、人事担当の起動を通す" 通す Agent "$(start HR)" $T/compare.jsonl
+check "比べるスキルを使った会話でも、研究担当の起動には確認を挟む" 確認 Agent "$(start Research)" $T/compare.jsonl
+check "比べるスキルを使った会話では、組み込みの Agent の起動も通す" 通す Agent "$(start general-purpose)" $T/compare.jsonl
+check "ほかのスキルを使っただけの会話では、確認を挟む" 確認 Agent "$(start Dev)" $T/topdown.jsonl
+check "比べるスキルの読み込みが引用されただけの会話では、確認を挟む" 確認 Agent "$(start Dev)" $T/quoted.jsonl
+check "会話の記録が無ければ、確認を挟む" 確認 Agent "$(start Dev)" $T/none.jsonl
+check "比べるスキルを使った会話でも、ほかのセッションへの送信には確認を挟む" 確認 SendMessage '{"to": "other"}' $T/compare.jsonl
+check "このセッションのサブエージェントへの送信は通す" 通す SendMessage '{"to": "abc123"}' $T/compare.jsonl
+echo "結果: $pass passed, $fail failed"
+(( fail == 0 ))
