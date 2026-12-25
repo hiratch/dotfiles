@@ -3,11 +3,14 @@
 
 依頼先が ~/.claude/agents/ に定義した担当（Agent ファイルの frontmatter の name）か、すべてのツールを持つ組み込みの Agent（general-purpose・claude）なら、確認ダイアログを出す。
 それ以外の組み込みの Agent（Explore など）やプラグインの Agent への依頼は、読み取りだけの調査に使うことが多いので通す。
-SendMessage は、宛先がこのセッションのサブエージェントなら通し、それ以外には確認ダイアログを出す。サブエージェントは起動のときに確認を経ていて、続きの依頼（反証など）のたびに確認を挟むと、ユーザーが応じるまでそこで止まるため。他のセッションへの送信は、依頼先の種類を宛先から判別できないので確認を挟む。このセッションのサブエージェントかは、会話の記録の隣のサブエージェントの記録の有無で判別する。
+比べるスキル（名前が -compare で終わる）を使った会話では、比べるスキルが並走させる Agent への依頼も通す。並走させるためのスキルなので、使うこと自体が起動の承認になるため。研究担当はそこに入らず、確認を挟む。research-flow が、起動ごとの確認ダイアログを前提に、チャットで承認を求めないため。
+SendMessage は、宛先がこのセッションのサブエージェントなら通し、それ以外には確認ダイアログを出す。サブエージェントは起動のときに承認を経ていて、続きの依頼（反証など）のたびに確認を挟むと、ユーザーが応じるまでそこで止まるため。他のセッションへの送信は、依頼先の種類を宛先から判別できないので確認を挟む。このセッションのサブエージェントかは、会話の記録の隣のサブエージェントの記録の有無で判別する。
 
 使い方:
   role-agent-gate
       PreToolUse の入力 JSON を stdin から読み、確認が要る呼び出しなら判定を JSON で stdout に書く
+
+契約のテスト: tests/role-agent-gate。このスクリプトを直したら流す。
 """
 
 from __future__ import annotations
@@ -26,6 +29,10 @@ GATED_BUILTIN_AGENTS = frozenset({"general-purpose", "claude"})
 MESSAGE_TOOL_NAME = "SendMessage"
 # サブエージェントの ID は英数字だけ。他のセッションの宛先（名前や uds: のソケット）と、パスを含む宛先を除く
 SUBAGENT_ID = re.compile(r"^[A-Za-z0-9]+$")
+# 比べるスキルが並走させる Agent（steps と /code-review を走らせる開発担当、人事のスキルを走らせる人事担当、反証などを頼む組み込みの Agent）
+COMPARE_SKILL_AGENTS = GATED_BUILTIN_AGENTS | {"Dev", "HR"}
+# スキルが読み込まれると、会話の記録に、その場所から始まる発言が残る（2026-12 に手元の記録で確かめた形。ユーザーが打ったときも Claude が呼んだときも同じ）。この形が変われば当たらなくなり、確認を挟む側に戻る。記録の行の引用（引用符の前に \ が付く）や、発言の途中での引用には当たらない
+COMPARE_SKILL_LOADED = re.compile(r'"text":\s*"Base directory for this skill: [^"\\]+-compare\\n')
 
 
 def main() -> None:
@@ -38,7 +45,9 @@ def main() -> None:
             ask(f"{to} へのメッセージには、ユーザーの承認が要る")
     elif tool_name in AGENT_TOOL_NAMES:
         requested = tool_input.get("subagent_type")
-        if requested in GATED_BUILTIN_AGENTS or requested in role_agent_names():
+        gated = requested in GATED_BUILTIN_AGENTS or requested in role_agent_names()
+        approved = requested in COMPARE_SKILL_AGENTS and uses_compare_skill(event)
+        if gated and not approved:
             ask(f"{requested} への依頼には、ユーザーの承認が要る")
 
 
@@ -58,6 +67,14 @@ def is_own_subagent(event: dict, to: object) -> bool:
     if not transcript or not isinstance(to, str) or not SUBAGENT_ID.match(to):
         return False
     return (Path(transcript).with_suffix("") / "subagents" / f"agent-{to}.jsonl").is_file()
+
+
+def uses_compare_skill(event: dict) -> bool:
+    transcript = Path(event.get("transcript_path") or "")
+    if not transcript.is_file():
+        return False
+    with transcript.open(encoding="utf-8", errors="replace") as lines:
+        return any(COMPARE_SKILL_LOADED.search(line) for line in lines)
 
 
 def role_agent_names() -> set[str]:
