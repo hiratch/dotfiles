@@ -26,7 +26,7 @@ description: 開発担当が使う。自分の変更を PR にして reviewer �
 
 依頼の言い方ではなく、今の状態から始める箇所を決める。見るのは、ブランチがリモートにあるか、PR があるか（draft か、本文があるか、reviewer がいるか）、base がどこか（ほかの PR のブランチなら stacked）、self-review の記録があって今の変更内容と合うか、CI の状態。済んだはずの工程も、PR が作り直されたり内容が変わったりしていれば、その前提が今も成り立つかを確かめる。言い方で入口を決めると、内容の変わった PR を前の状態のまま扱ってしまうため。
 
-最初の応答では、この状態、これから行うこと、ユーザーに決めてもらうこと（draft PR の作成、使う self-review のスキル、Description の下読みをするサブエージェントの承認、状態や会話から分からなければ関連する Issue と前提の PR）をまとめて示す。往復を減らすため。
+最初の応答では、この状態、これから行うこと、ユーザーに決めてもらうこと（draft PR の作成、Description の下読みをするサブエージェントの承認、状態や会話から分からなければ関連する Issue と前提の PR）をまとめて示す。往復を減らすため。
 
 ## 流れ
 
@@ -42,7 +42,7 @@ self-review の前に作る。self-review の中で CI の結果を扱えるた�
 
 ### 2. self-review
 
-self-review は self-review のスキルが受け持ち、どれを使うかはユーザーが決める。
+self-review は self-review-pr-compare が受け持つ。draft PR を作ったら、始めてよいかを問わずに続けて始める。
 
 self-review で「Description で説明する」と合意した点は、その場で文面にせず、Description を書くときにまとめて入れる。校正を 1 回にするため。self-review が控えた結果のうち、確かめた課題の木、Description で説明する点、reviewer に判断を委ねると決めた点、確かめられなかった範囲、Issue にしたものが、Description の材料になる。
 
