@@ -1,0 +1,21 @@
+# ~/.codex/config.toml からリンクする共通設定。変更は直接反映される。
+# モデル名・認証・組織固有の接続先は端末側で設定する。
+model_reasoning_effort = "xhigh"
+approval_policy = "on-request"
+default_permissions = "dotfiles-workspace"
+
+[permissions.dotfiles-workspace]
+extends = ":workspace"
+
+[permissions.dotfiles-workspace.filesystem]
+# Linux / WSL の deny glob 展開上限。深い構成では端末側で調整する。
+glob_scan_max_depth = 16
+
+[permissions.dotfiles-workspace.filesystem.":workspace_roots"]
+".env*" = "deny"
+"**/.env*" = "deny"
+
+[tui]
+alternate_screen = "always"
+notifications = true
+notification_method = "bel"

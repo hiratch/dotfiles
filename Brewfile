@@ -21,6 +21,7 @@ brew "imagemagick"
 brew "libgccjit"
 brew "llvm"
 brew "pwgen"
+brew "python"    # Codex 設定の展開・フック（Python 3.11 以降）
 brew "ripgrep"
 brew "uv"
 brew "vim"

@@ -60,6 +60,9 @@ ln -sfn "$HOME/dotfiles/.claude/settings.json" "$HOME/.claude/settings.json"
 # themes はディレクトリごと張る。/theme の編集機能で色を変えた結果が dotfiles 側に残る。
 ln -sfn "$HOME/dotfiles/.claude/themes" "$HOME/.claude/themes"
 
+# Codex は Claude と独立した実体から展開する。単独実行も可能。
+python "$HOME/dotfiles/ai/codex/install.py"
+
 echo "ユーザー環境のセットアップが完了しました！"
 
 # マシン固有設定の生成 (Git 管理外のため新しいマシンでは存在しない)
