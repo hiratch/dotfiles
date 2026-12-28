@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""会話の圧縮の後に、圧縮の前に触れていたスキル・担当の本文・案件メモリのファイルを Claude に示し、それに依って判断する前に読み直させる。Claude Code の SessionStart の hook（matcher は compact）で、標準出力が圧縮の後の文脈に足される。
+
+圧縮の前に読んだファイルの中身は、圧縮の後の文脈に戻るとは限らない（Claude Code の文書の "What survives compaction"）。要約にも、手順や決定の中身や、何に触れたかが残るとは限らないので、読み直さないまま使うと、手順と違うやり方や古い決定で動くことがある。そこで、会話の記録から拾って示す。
+
+- 拾うのは、Read・Edit・Write の道具で触れたパスと、Bash のコマンドに現れたパス（cat・sed・tail で読むことが多いため）。書き込んだものも、圧縮の後に中身が文脈に無いのは同じなので拾う。スキルの呼び出しは拾わない（呼び出したスキルの本文は、圧縮の後に Claude Code が上限まで入れ直す）
+- Bash では、/ か ~/ で始まるパスと、相対パスで書いた .md を拾い、読んだか触れただけかは分けない。相対パスは、記録のその行の作業ディレクトリ（前のコマンドの cd が次のコマンドに残ったときは、その先）から、同じコマンドの中で前にある cd の先を順に辿って解く（cd の先は ~ のほかは展開せず、効いたかも見分けない）。これに当たらない書き方（変数を含むパス、波括弧の展開など）は拾わず、cd でない移動（git -C など）は辿らない
+- 示すのは、拾ったパスの実体が次に当たる .md
+  - スキルと担当の本文: パスに .claude/skills/ か .claude/agents/ を含む。読み直すべきは前に読んだ版なので、Claude Code の中で効いているかも、どこにある写しかも問わない
+  - 案件メモリ: ~/.claude/projects/*/memory/ の直下
+- 次のものは示さない
+  - MEMORY.md: 今の案件のものは、圧縮の後に Claude Code が読み込み直す。ほかの案件のものは、触れることがまれなので、判定を簡単に保つために一緒に除く
+  - 消えたファイル: 読み直せない
+- 記録の全体から拾う。前の圧縮の後に足したこの一覧も要約に畳まれるので、圧縮のたびに初めから拾い直す
+- 新しく触れたものを上に置く。同じファイルを ~/.claude と実体の 2 つのパスで触れても 1 行にする
+
+使い方:
+  compact-reread
+      hook の入力 JSON を stdin から読み、示すものがあれば文を stdout に書く
+
+契約のテスト: tests/compact-reread。この hook を直したら流す。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+# シェルの語を区切る文字。コマンドの中のパスの候補は、ここで切る
+WORD_DELIMITERS = r"\s'\"`;|&<>(){}\[\]"
+# Bash のコマンドの中の、~/ か / で始まるパスの候補（~user の形は展開できないので拾わない）。グロブや変数の展開を含む箇所で切る（切れた残りは存在しないか .md でないので落ちる）
+PATH_IN_COMMAND = re.compile(rf"(?:~/|/)[^{WORD_DELIMITERS}$*?]+")
+# Bash のコマンドの中の、相対パスで書いた .md の候補（語の初めから .md までで、グロブ・変数の展開・オプション・URL を含まないもの）
+RELATIVE_MD_IN_COMMAND = re.compile(rf"(?<![^{WORD_DELIMITERS}=])[^{WORD_DELIMITERS}$*?~/:-][^{WORD_DELIMITERS}$*?:]*\.md(?![\w.])")
+# Bash のコマンドの中の cd と、その先（引数の無い cd では、先も無い）。行頭か、; & | ( 改行の後に置いたもの（間は空白だけ）を見る（if の then の後などは見ない）。空白を含む先は、空白の前で切れる。
+# ( ) の中だけで効く cd、失敗した cd、pushd は見分けないので、その後の相対パスは外れるか、そこにある同じ相対パスの別のファイルとして載ることがある
+CD_IN_COMMAND = re.compile(r"(?:^|[;&|(\n])[ \t]*cd(?=$|[\s;&|)])(?:[ \t]+([^\s;&|)]+))?")
+
+NOTICE = (
+    "会話の圧縮の前に、スキル・担当の本文・案件メモリのファイルのうち、次のものに触れていた（読んだ、書いた、コマンドで扱った。新しく触れた順）。"
+    "中身は圧縮で文脈から落ちていることがあり、要約に手順や決定の中身が残っているとは限らない。"
+    "そこに書いてある手順・決定・引き継ぎに依って判断する前に、そのファイルを読み直す。\n"
+)
+
+
+def main() -> None:
+    hook_input = json.load(sys.stdin)
+    transcript = Path(hook_input["transcript_path"])
+    if not transcript.exists():
+        # --fork-session で分けた直後に圧縮すると、分けた会話の記録はまだ書かれていない（観測・2026-12）。拾えるものが無いので何も示さない
+        return
+    paths = files_to_reread(transcript, Path(hook_input["cwd"]))
+    if paths:
+        sys.stdout.write(NOTICE + "".join(f"- {p}\n" for p in paths))
+
+
+def files_to_reread(transcript: Path, cwd: Path) -> list[str]:
+    """記録に現れたパスのうち示すものを、実体のパスにまとめ、新しく触れた順に返す。"""
+    projects_dir = Path("~/.claude/projects").expanduser().resolve()
+    last_seen: dict[str, int] = {}
+    for order, (raw, base_dirs) in enumerate(paths_in_transcript(transcript)):
+        try:
+            # 起点を順に辿る。絶対パスは、それより前を置き換える（シェルの cd と同じ）
+            path = cwd.joinpath(*(Path(d).expanduser() for d in base_dirs), Path(raw).expanduser()).resolve()
+            shown = is_instruction_file(path, projects_dir)
+        except (OSError, ValueError, RuntimeError):
+            # パスとして解けない文字列（NUL を含む、~user の形）や、OS が扱えない名前や場所（長すぎる名前、権限、リンクのループ）が記録に現れることがある。その 1 件だけを飛ばし、ほかのファイルは示す
+            continue
+        if shown:
+            last_seen[str(path)] = order
+    return sorted(last_seen, key=last_seen.__getitem__, reverse=True)
+
+
+def paths_in_transcript(transcript: Path):
+    """Claude の Read・Edit・Write の file_path と、Bash のコマンドに現れたパスを、それを解く起点のディレクトリの並び（記録のその行の作業ディレクトリと、同じコマンドの中で前にある cd の先）と組にして、記録の順に返す。"""
+    # 書きかけの最後の行は多バイト文字の途中で切れていることがあるので、復号できないバイトは置き換え、その行は下の json.loads で飛ばす
+    with transcript.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if '"tool_use"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                # 記録は非同期に書かれるので、最後の行が書きかけのことがある
+                continue
+            if entry.get("type") != "assistant":
+                continue
+            base_dirs = [entry["cwd"]] if entry.get("cwd") else []
+            for block in entry.get("message", {}).get("content") or []:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                tool_input = block.get("input") or {}
+                if block.get("name") in ("Read", "Edit", "Write"):
+                    yield tool_input.get("file_path", ""), base_dirs
+                elif block.get("name") == "Bash":
+                    command = tool_input.get("command", "")
+                    for raw in PATH_IN_COMMAND.findall(command):
+                        yield raw, base_dirs
+                    for match in RELATIVE_MD_IN_COMMAND.finditer(command):
+                        yield match.group(), base_dirs + cd_targets_before(command, match.start())
+
+
+def cd_targets_before(command: str, end: int) -> list[str]:
+    """command の end より前にある cd の先を、書かれた順に返す（引数の無い cd は ~）。"""
+    # 変数や cd - の先は展開せず、書かれたまま返す。辿った先は無いディレクトリになり、その後の相対パスは載らない。
+    # その cd を飛ばして cd の前の作業ディレクトリで解くと、そこにある同じ相対パスの別のファイルを載せることがある
+    return [(cd.group(1) or "~").strip("'\"") for cd in CD_IN_COMMAND.finditer(command, 0, end)]
+
+
+def is_instruction_file(path: Path, projects_dir: Path) -> bool:
+    if path.suffix != ".md" or not path.is_file():
+        return False
+    in_skill_or_agent = any(parent == ".claude" and child in ("skills", "agents") for parent, child in zip(path.parts, path.parts[1:]))
+    in_memory = path.parent.name == "memory" and path.parent.parent.parent == projects_dir and path.name != "MEMORY.md"
+    return in_skill_or_agent or in_memory
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""今の tmux（byobu）のウィンドウの状態を、`tmux source-file` で開き直せる形で保存する。
+
+~/.byobu/saved-state/<日時>/ に、ウィンドウを足す tmux のコマンドの列（restore.tmux）と、シェルのペインの最後の表示を置き、saved-state/last をそこに向ける。前の状態を開き直すには、byobu の中で `tmux source-file ~/.byobu/saved-state/<日時>/restore.tmux` を実行する。その版にある会話を今も開いているなら、二重に開かないように、先に閉じるか、要る行だけを実行する。
+
+Claude Code のペインは、開いていた会話を `claude --resume` で開き直す。会話の ID を読めなければ、シェルのペインとして扱う。複数のセッションのウィンドウは、開き直した 1 つのセッションにまとまる。
+
+契約のテスト: tests/byobu-save-state。このスクリプトか .tmux.conf を直したら流す。
+"""
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SAVED = Path.home() / ".byobu/saved-state"
+KEEP = 20
+SCREEN_LINES = 200
+PANE_FIELDS = ("pane_id", "pane_pid", "window_id", "window_active", "automatic-rename", "window_layout",
+               "pane_current_path", "window_name")
+
+
+def main():
+    SAVED.mkdir(parents=True, exist_ok=True)
+    SAVED.chmod(0o700)
+    with open(SAVED / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        save(SAVED / time.strftime("%Y%m%dT%H%M%S"))
+
+
+def save(target):
+    panes = list_panes()
+    if not panes:
+        sys.exit("tmux のウィンドウを読めないので、保存しない")
+    # 途中で止められても last が書きかけを指さないように、書き終えてから名前を付ける
+    writing = SAVED / ".writing"
+    shutil.rmtree(writing, ignore_errors=True)
+    writing.mkdir()
+    commands, screens = restore_commands(panes, target)
+    (writing / "restore.tmux").write_text("\n".join(commands) + "\n", encoding="utf-8")
+    for name, text in screens.items():
+        (writing / name).write_text(text, encoding="utf-8")
+    shutil.rmtree(target, ignore_errors=True)
+    writing.rename(target)
+
+    link = SAVED / ".last"
+    link.unlink(missing_ok=True)
+    link.symlink_to(target.name)
+    link.replace(SAVED / "last")
+    # 名前の日時の順では、時差のある場所へ移って時計が戻ると、今書いた版を古いとみなして消してしまう
+    for old in sorted(SAVED.glob("2*"), key=lambda version: version.stat().st_mtime)[:-KEEP]:
+        shutil.rmtree(old)
+
+
+def restore_commands(panes, target):
+    """ウィンドウを今のセッションの末尾に足す tmux のコマンドの列と、それが表示するシェルの画面を返す"""
+    children = child_processes()
+    conversations = claude_conversations()
+    commands, screens = [], {}
+    for i, pane in enumerate(panes):
+        directory = "-c " + quote(pane["pane_current_path"])
+        running = children.get(pane["pane_pid"], [])
+        conversation = next((conversations[pid] for pid, _ in running if pid in conversations), None)
+        shell = ""
+        if not conversation:
+            screens[f"{i}.txt"] = last_screen(pane["pane_id"], running)
+            shell = " " + shlex.quote(f"cat {shlex.quote(str(target / f'{i}.txt'))}; exec $SHELL")
+        if i == 0 or panes[i - 1]["window_id"] != pane["window_id"]:
+            name = "" if pane["automatic-rename"] == "1" else f" -n {quote(pane['window_name'])}"
+            background = "" if pane["window_active"] == "1" else " -d"
+            commands.append(f"new-window{background} -a -t ':$'{name} {directory}{shell}")
+        else:
+            commands.append(f"split-window -t ':$' {directory}{shell}")
+            # 分けるたびに均しておかないと、最後のペインが小さくなり過ぎて次を分けられない
+            commands.append("select-layout -t ':$' tiled")
+        if conversation:
+            # 直に起動せずシェルに打つのは、シェルの関数で足している起動の引数を効かせるため
+            commands.append(f"send-keys -t ':$' {shlex.quote(f'claude --resume {conversation}')} Enter")
+        if i + 1 == len(panes) or panes[i + 1]["window_id"] != pane["window_id"]:
+            commands.append(f"select-layout -t ':$' {shlex.quote(pane['window_layout'])}")
+    return commands, screens
+
+
+def list_panes():
+    fields = "\t".join("#{%s}" % field for field in PANE_FIELDS)
+    rows = [row.split("\t", len(PANE_FIELDS) - 1) for row in run("tmux", "list-panes", "-a", "-F", fields).splitlines()]
+    # 改行を含むディレクトリのペインは行が割れて読めない。ほかのペインの保存を止めないように、そのペインだけを飛ばす。
+    # byobu でつなぎ直すと、同じウィンドウを共有するセッションが増え、同じペインが重ねて出る
+    return list({row[0]: dict(zip(PANE_FIELDS, row)) for row in rows if len(row) == len(PANE_FIELDS)}.values())
+
+
+def last_screen(pane_id, running):
+    text = run("tmux", "capture-pane", "-e", "-p", "-S", f"-{SCREEN_LINES}", "-t", pane_id).rstrip("\n") + "\n\033[0m"
+    return text + "".join(f"── 保存したときに実行中だったコマンド: {command}\n" for _, command in running)
+
+
+def claude_conversations():
+    """動いている Claude Code のプロセスの PID から、開いている会話の ID を引く表。読めなければ空"""
+    try:
+        sessions = json.loads(run("claude", "agents", "--json"))
+        return {str(session["pid"]): session["sessionId"] for session in sessions if "pid" in session and "sessionId" in session}
+    except FileNotFoundError:  # Claude Code を入れていないマシン
+        return {}
+    except (subprocess.TimeoutExpired, ValueError, TypeError) as error:
+        notify(f"Claude Code の会話を保存できなかった: {error!r}")
+        return {}
+
+
+def child_processes():
+    children = {}
+    for line in run("ps", "-axo", "pid=,ppid=,args=").splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3:  # 引数に U+2028 などを含むプロセスは、行が割れて欄が足りない
+            pid, parent, command = fields
+            children.setdefault(parent, []).append((pid, command))
+    return children
+
+
+def quote(text):
+    """tmux が名前やディレクトリの中の # を書式として展開しないようにして、引用する"""
+    # shlex.quote は % で始まる名前を囲まず、tmux はそれを %if などの命令と読んで、復元のファイルの全体を読めなくなる
+    return "'" + text.replace("#", "##").replace("'", "'\"'\"'") + "'"
+
+
+def notify(message):
+    """保存できていないことに、再起動で失う前に気づけるように、つながっている端末に示す"""
+    run("tmux", "display-message", "-d", "10000", message)
+
+
+def run(*command):
+    return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=30).stdout
+
+
+try:
+    main()
+except BaseException as error:
+    notify(f"byobu の状態を保存できなかった: {error!r}")
+    raise

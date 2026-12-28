@@ -1,0 +1,214 @@
+#!/bin/zsh
+# 公開の文面の検査（.githooks/commit-msg と .claude/hooks/sensitive-text-guard）の契約のテスト。
+# 使い方: tests/public-text-check [dotfiles の作業ツリー（既定はこのスクリプトのあるリポジトリ）]
+# 仮の検査の文字列 zzsecretzz を置いた使い捨てのリポジトリを一時のディレクトリに作り、契約の文ごとに結果を見る。
+# テストは契約ごとにまとめて並べる。名前の番号（C1、H1 など）は識別子で、並びの順ではない。
+# 要るもの: zsh、git、python3。本物の検査の文字列とネットワークは使わない。
+WT=${1:-${0:A:h:h}}
+HOOK=$WT/.claude/hooks/sensitive-text-guard
+T=$(mktemp -d)
+trap 'rm -rf $T' EXIT
+trap 'exit 130' INT TERM HUP  # シグナルで止められたときも、exit を経て EXIT の trap で片付ける
+pass=0; fail=0
+ok() { pass=$((pass+1)); echo "PASS $1"; }
+ng() { fail=$((fail+1)); echo "FAIL $1"; }
+
+# 検査の文字列のファイルを持つリポジトリと、その worktree、持たないリポジトリ、Git の外
+git init -q $T/repo && git -C $T/repo config core.hooksPath $WT/.githooks
+print -r -- 'zzsecretzz' > $T/repo/.git/info/sensitive-patterns
+git -C $T/repo -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init 2>/dev/null
+git -C $T/repo worktree add -q -b wt $T/repo-wt 2>/dev/null
+git init -q $T/plain && git -C $T/plain config core.hooksPath $WT/.githooks
+mkdir -p $T/nogit
+C="git -c user.name=t -c user.email=t@example.invalid"
+
+# --- commit-msg ---
+if ${=C} -C $T/repo commit -q --allow-empty -m 'add ZZSECRETZZ note' 2>$T/err; then ng "C1 検査の文字列を含むメッセージは止まる"; else grep -q 'commit-msg' $T/err && ok "C1 検査の文字列を含むメッセージは止まる" || ng "C1 検査の文字列を含むメッセージは止まる（止めたのが commit-msg でない: $(head -1 $T/err)）"; fi
+${=C} -C $T/repo commit -q --allow-empty -m 'add note' 2>/dev/null && ok "C2 含まないメッセージは通る" || ng "C2 含まないメッセージは通る"
+${=C} -C $T/plain commit -q --allow-empty -m 'add zzsecretzz note' 2>/dev/null && ok "C3 検査の文字列のファイルが無いリポジトリでは通る" || ng "C3 検査の文字列のファイルが無いリポジトリでは通る"
+# 検査の文字列の行を消すコミットを commit -v で作り、差分の削除行にだけ文字列を出す。文字列の行を足すコミットは pre-commit が止めるので --no-verify で作る
+print -r -- 'zzsecretzz' > $T/repo/old.txt && git -C $T/repo add old.txt && ${=C} -C $T/repo commit -q --no-verify -m 'add old' && git -C $T/repo rm -q old.txt
+GIT_EDITOR=true ${=C} -C $T/repo commit -q -v -e -m 'remove old' 2>/dev/null && ok "C4 commit -v で付く差分にだけある文字列では止めない" || ng "C4 commit -v で付く差分にだけある文字列では止めない"
+printf 'add note\n# zzsecretzz in a comment line\n' > $T/msg
+if ${=C} -C $T/repo commit -q --allow-empty --cleanup=verbatim -F $T/msg 2>/dev/null; then ng "C5 コメント行にある文字列でも止める"; else ok "C5 コメント行にある文字列でも止める"; fi
+if ${=C} -C $T/repo-wt commit -q --allow-empty -m 'add zzsecretzz note' 2>$T/err; then ng "C6 worktree でも、本体の検査の文字列でメッセージを止める"; else grep -q 'commit-msg' $T/err && ok "C6 worktree でも、本体の検査の文字列でメッセージを止める" || ng "C6 worktree でも、本体の検査の文字列でメッセージを止める（止めたのが commit-msg でない: $(head -1 $T/err)）"; fi
+
+# --- sensitive-text-guard ---
+payload() { # $1=cwd $2=command → Claude Code が hook に渡すのと同じ形の入力
+  python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[2]},"cwd":sys.argv[1]}))' "$1" "$2"
+}
+judge() { payload "$1" "$2" | $HOOK 2>$T/hookerr; } # $1=cwd $2=command → hook の標準出力
+is_decision() { # $1=deny か ask → 標準入力の hook の出力がその判定なら成功
+  python3 -c 'import json,sys; s=sys.stdin.read().strip(); sys.exit(0 if s and json.loads(s)["hookSpecificOutput"]["permissionDecision"]==sys.argv[1] else 1)' "$1"
+}
+denies() { judge "$1" "$2" | is_decision deny; }
+silent() { out=$(judge "$1" "$2"); [ $? -eq 0 ] && [ -z "$out" ]; }
+# 複数の形で 1 つの契約を確かめ、落ちたときはどの形かを名前に添える。$1=名前 $2=cwd 残り=コマンド
+all_deny() { local name=$1 dir=$2 missed=(); shift 2; for c in "$@"; do denies $dir "$c" || missed+=("$c"); done; [ ${#missed} -eq 0 ] && ok "$name" || ng "$name（通した形: ${(j:, :)missed}）"; }
+all_silent() { local name=$1 dir=$2 missed=(); shift 2; for c in "$@"; do silent $dir "$c" || missed+=("$c"); done; [ ${#missed} -eq 0 ] && ok "$name" || ng "$name（照らした形: ${(j:, :)missed}）"; }
+echo "python3: $(command -v python3) $(python3 --version 2>&1)（hook はこの python3 で動く）"
+
+# 本文のファイル
+print -r -- 'body with zzsecretzz' > $T/repo/body.md
+mkdir -p $T/repo/sub "$T/repo/a b"
+print -r -- 'body with zzsecretzz' > $T/repo/sub/body.md
+print -r -- 'body with zzsecretzz' > "$T/repo/a b/body.md"
+print -r -- 'clean body' > $T/repo/clean.md
+# H13 のファイルは sub にだけ置く。作業ディレクトリに同じ名前のファイルがあると、cd を無視した hook もそちらを読んで拒否し、区別できないため
+print -r -- 'body with zzsecretzz' > $T/repo/sub/only-in-sub.md
+
+# --- gh を含まないコマンド、検査の文字列のファイルが無いリポジトリ、Git の外では何もしない ---
+silent $T/repo 'echo zzsecretzz' && ok "H6 gh を含まないコマンドには何も出さない" || ng "H6 gh を含まないコマンドには何も出さない"
+silent $T/plain 'gh pr create --draft --title t --body zzsecretzz' && ok "H7 検査の文字列のファイルが無いリポジトリでは何も出さない" || ng "H7 検査の文字列のファイルが無いリポジトリでは何も出さない"
+silent $T/nogit 'gh pr create --draft --title t --body zzsecretzz' && ok "H9 Git の外では何も出さない" || ng "H9 Git の外では何も出さない"
+
+# --- 読み取りだけの gh は何も公開しないので照らさない。読み取りでない gh が 1 つでもあれば、コマンドの全体を照らす ---
+reads_only=(
+  'gh pr view 1 -R zzsecretzz/r --json body'
+  'gh api repos/zzsecretzz/r/pulls/1/reviews --paginate'
+  'cd zzsecretzz && gh pr list'
+  'gh search issues zzsecretzz --owner o'
+)
+all_silent "H34 gh の呼び出しがすべて読み取りだけなら、検査の文字列があっても何も出さない" $T/repo $reads_only
+reads=(
+  'gh pr diff 1 -R zzsecretzz/r'
+  'gh issue view 1 -R zzsecretzz/r'
+  'gh issue list -R zzsecretzz/r'
+  'gh repo view zzsecretzz/r'
+  'gh run view 1 -R zzsecretzz/r'
+  'gh api -X GET repos/zzsecretzz/r/issues'
+  'gh api --method GET repos/zzsecretzz/r/issues'
+  $'gh api repos/zzsecretzz/r/issues -q \'.[] | {number,title}\''
+  $'gh pr view 1 -R zzsecretzz/r  # don\'t post'
+  $'gh api -i -H \'Accept: application/json; q=1\' -p x -t \'{{.title}}\' repos/zzsecretzz/r/issues'
+  $'gh api repos/zzsecretzz/r/issues -q \'.[] | .title\''
+  $'gh api repos/zzsecretzz/r/issues \\\n  --jq \'.[] | .title\''
+)
+all_silent "H44 読み取りの一覧の副コマンドと、gh api の GET の明示・値を取る短いフラグは、検査の文字列があっても照らさない" $T/repo $reads
+# gh を別の語の一部として含むだけのコマンド（ファイル名やディレクトリ名の gh）は、gh の呼び出しとみなさない
+not_gh=(
+  'for f in gh-*.md; do cat $f; done'
+  'ls ~/src/gh/ && cat $X'
+  'cat notes.gh $X'
+)
+all_silent "H47 gh を別の語の一部として含むだけのコマンドは照らさない" $T/repo $not_gh
+with_publishing=(
+  'gh pr view 1 -R zzsecretzz/r --json body | gh pr comment 2 --body-file -'
+  'gh pr create --draft --title t --body "see gh pr view -R zzsecretzz/r"'
+)
+all_deny "H35 読み取りでない gh が 1 つでもあれば照らす（パイプの先、本文の中の gh の書き方）" $T/repo $with_publishing
+api_writes=(
+  'gh api repos/zzsecretzz/r/issues -fbody=x'
+  'gh api repos/zzsecretzz/r/issues --field=body=x'
+  'gh api repos/zzsecretzz/r/issues "-f" body=x'
+  'gh api -XPOST repos/zzsecretzz/r/issues'
+  'gh api --method=PATCH repos/zzsecretzz/r/issues/1'
+  'gh api repos/zzsecretzz/r/issues --input=clean.md'
+  'gh api -X GET search/issues -f q=zzsecretzz'
+  'gh api -X GET -X POST repos/zzsecretzz/r/issues'
+  'gh api repos/zzsecretzz/r/issues -if title=x'
+)
+all_deny "H36 gh api は、フィールド・入力・GET 以外のメソッドのどれかがあれば、綴りによらず照らす（-X GET を明示したフィールドも）" $T/repo $api_writes
+unlisted=(
+  'gh pr checks 1 -R zzsecretzz/r'
+  'gh -R zzsecretzz/r pr view 1'
+)
+all_deny "H37 読み取りの一覧の外の書き方は照らす" $T/repo $unlisted
+# 読み取りの判定は、gh の呼び出しの語を引用を解いて取る。引用符の中の区切りの文字、コマンド置換、行の継続、リダイレクトの後ろの書き込みの印も見る
+hidden_writes=(
+  $'gh api repos/o/r/issues --jq \'.x | .y\' -f title=zzsecretzz'
+  $'gh api \'repos/o/r/issues?per_page=1&page=2\' -X POST -f title=zzsecretzz'
+  $'gh api repos/o/r/issues -H \'Accept: application/json; q=1\' -f title=zzsecretzz'
+  'gh api repos/o/r/issues/$(echo 1)/comments -f body=zzsecretzz'
+  'gh api repos/o/r/issues/`echo 1; true`/comments -f body=zzsecretzz'
+  'bash -c "gh api repos/o/r/issues -f title=zzsecretzz"'
+  $'gh api repos/o/r/issues \\\n  -f title=zzsecretzz'
+  'gh api repos/o/r/issues 2>&1 -f title=zzsecretzz'
+  'gh api repos/o/r/issues &>/dev/null -f title=zzsecretzz'
+  'gh api repos/o/r/issues <&0 -f title=zzsecretzz'
+  'gh api repos/o/r/issues >| out.json -f title=zzsecretzz'
+  'F=-f; gh api repos/o/r/issues $F title=zzsecretzz'
+  'gh api repos/o/r/issues#x -f title=zzsecretzz'
+)
+all_deny "H43 gh api の書き込みの印は、引用符の中の区切り・コマンド置換・行の継続・リダイレクトの後ろにあっても照らす" $T/repo $hidden_writes
+
+# --- 書き込みの gh は、コマンドの文全体と、コマンドが名指す既存のファイルの中身を照らす ---
+denies $T/repo 'gh pr create --draft --title t --body "x zzsecretzz y"' && ok "H1 --body の値" || ng "H1 --body の値"
+denies $T/repo 'gh pr create --draft --title t --body-file body.md' && ok "H2 --body-file で渡すファイル" || ng "H2 --body-file で渡すファイル"
+denies $T/repo 'gh api repos/o/r/issues/1/comments -F body=@body.md' && ok "H3 gh api の @ファイル" || ng "H3 gh api の @ファイル"
+denies $T/repo $'gh pr comment 1 --body "$(cat <<\'EOF\'\nline zzsecretzz\nEOF\n)"' && ok "H4 heredoc の本文" || ng "H4 heredoc の本文"
+silent $T/repo 'gh pr create --draft --title t --body "clean text"' && ok "H5 含まない gh のコマンドには何も出さない" || ng "H5 含まない gh のコマンドには何も出さない"
+denies $T/repo-wt 'gh pr create --draft --title t --body zzsecretzz' && ok "H8 worktree の中からも拒否する" || ng "H8 worktree の中からも拒否する"
+denies $T/repo "gh pr create --draft --title t --body-file \"$T/repo/a b/body.md\"" && ok "H15 引用符で囲んだ、空白を含むパスの本文のファイル" || ng "H15 引用符で囲んだ、空白を含むパスの本文のファイル"
+denies $T/repo "gh pr create --draft --title t --body-file=\"$T/repo/sub/body.md\"" && denies $T/repo "gh api repos/o/r/issues/1/comments -F body=@\"$T/repo/sub/body.md\"" && ok "H16 = の後ろを引用符で囲んだ本文のファイル" || ng "H16 = の後ろを引用符で囲んだ本文のファイル"
+denies $T/repo 'gh pr comment 1 --body "~~古い案~~ zzsecretzz"' && ok "H17 ~ で始まる語があっても検査する" || ng "H17 ~ で始まる語があっても検査する"
+denies $T/repo "gh pr comment 1 --body \"\$(sed -n p $T/repo/sub/body.md)\"" && silent $T/repo "gh pr comment 1 --body \"\$(sed -n p $T/repo/clean.md)\"" && ok "H25 本文を渡す引数の外で名指したファイルも読む" || ng "H25 本文を渡す引数の外で名指したファイルも読む"
+# HOME を一時のディレクトリにし、~/ で書いた本文のファイルをそこに置く
+mkdir -p $T/home && print -r -- 'body with zzsecretzz' > $T/home/body.md && print -r -- 'clean body' > $T/home/clean.md
+HOME=$T/home denies $T/repo 'gh pr create --draft --title t --body-file ~/body.md' && HOME=$T/home silent $T/repo 'gh pr create --draft --title t --body-file ~/clean.md' && ok "H26 ~/ で書いた本文のファイル" || ng "H26 ~/ で書いた本文のファイル"
+mkdir -p $T/repo/k=v && print -r -- 'body with zzsecretzz' > $T/repo/k=v/body.md && print -r -- 'clean body' > $T/repo/k=v/clean.md
+denies $T/repo "gh pr create --draft --title t --body-file=$T/repo/k=v/body.md" && silent $T/repo "gh pr create --draft --title t --body-file=$T/repo/k=v/clean.md" && ok "H30 --body-file= の後ろの、= を含むパスの本文のファイル" || ng "H30 --body-file= の後ろの、= を含むパスの本文のファイル"
+# 空白の無い長い語（名前の上限を超える）を、名指したファイルの候補として調べても、検査は続く
+long_word=${(l:300::a:)}
+denies $T/repo "gh pr comment 1 --body \"$long_word zzsecretzz\"" && ok "H45 空白の無い長い語があっても、確認に落ちずに照合する" || ng "H45 空白の無い長い語があっても、確認に落ちずに照合する"
+print -r -- 'body with ZzSecretZz' > $T/repo/upper.md
+mixed_case=(
+  'gh pr comment 1 --body "x ZzSecretZz y"'
+  'gh pr create --draft --title t --body-file upper.md'
+)
+all_deny "H48 大文字小文字を区別せずに照らす（コマンドの文と名指したファイル）" $T/repo $mixed_case
+# 空行にだけ当たる検査の文字列。コマンドの文には空行が無いので、当たるのは名指したファイルの空行だけ
+git init -q $T/emptymatch && print -r -- '^$' > $T/emptymatch/.git/info/sensitive-patterns && printf 'a\n\nb\n' > $T/emptymatch/blank.md
+denies $T/emptymatch 'gh pr create --draft --title t --body-file blank.md' && ok "H42 当たった部分が空の文字列でも、名指したファイルで当たれば止める" || ng "H42 当たった部分が空の文字列でも、名指したファイルで当たれば止める"
+
+# --- 検査の文字列のファイルそのものを名指す gh。escaped の正規表現は、自分の行の文字（バックスラッシュを含む）には当たらない ---
+git init -q $T/escaped && print -r -- 'zz\.secret' > $T/escaped/.git/info/sensitive-patterns
+denies $T/escaped "gh gist create $T/escaped/.git/info/sensitive-patterns" && ok "H27 検査の文字列のファイルを名指す gh は、照合の結果に依らず止める" || ng "H27 検査の文字列のファイルを名指す gh は、照合の結果に依らず止める"
+out=$(judge $T/repo "gh pr comment 1 --body-file $T/repo/.git/info/sensitive-patterns")
+print -r -- "$out" | is_decision deny && [[ $out != *zzsecretzz* ]] && ok "H28 検査の文字列のファイルを名指して止めるとき、理由に中身を並べない" || ng "H28 検査の文字列のファイルを名指して止めるとき、理由に中身を並べない"
+
+# --- 本文を読むファイルのパスを、展開の前の文から解決できない書き方は止める。解決できるものと、本文のファイルでないものは止めない ---
+denies $T/repo "D=$T/repo/sub; gh pr create --draft --title t --body-file \$D/body.md" && ok "H11 変数を経るパスの本文のファイル" || ng "H11 変数を経るパスの本文のファイル"
+denies $T/repo "D=$T/repo/sub; gh pr create --draft --title t --body \"\$(cat \$D/body.md)\"" && ok "H12 \$(cat 変数を経るパス) で渡す本文" || ng "H12 \$(cat 変数を経るパス) で渡す本文"
+denies $T/repo 'cd sub && gh pr create --draft --title t --body-file only-in-sub.md' && ok "H13 cd した先の相対パスの本文のファイル" || ng "H13 cd した先の相対パスの本文のファイル"
+denies $T/repo 'gh pr create --draft --title t --body-file sub/*.md' && ok "H14 グロブで書いた本文のファイル" || ng "H14 グロブで書いた本文のファイル"
+denies $T/repo "D=$T/repo/sub; gh pr create --draft --title t --body-file - < \$D/body.md" && ok "H22 < で読ませる、変数を経るパスの本文のファイル" || ng "H22 < で読ませる、変数を経るパスの本文のファイル"
+denies $T/repo "D=$T/repo/sub; gh api repos/o/r/issues/1/comments --input \$D/body.md" && denies $T/repo "D=$T/repo/sub; gh release create v1 --notes-file \$D/body.md" && denies $T/repo "D=$T/repo/sub; gh api repos/o/r/issues/1/comments --field body=@\$D/body.md" && ok "H23 --input・--notes-file・--field で渡す、変数を経るパスの本文のファイル" || ng "H23 --input・--notes-file・--field で渡す、変数を経るパスの本文のファイル"
+denies $T/repo "D=$T/repo/sub; gh pr create --draft --title t -F\$D/body.md" && denies $T/repo "D=$T/repo/sub; gh api repos/o/r/issues/1/comments -Fbody=@\$D/body.md" && ok "H29 -F に続けて書いた、変数を経るパスの本文のファイル" || ng "H29 -F に続けて書いた、変数を経るパスの本文のファイル"
+denies $T/repo "gh pr create --draft --title t --body-file $T/repo/a\\ b/body.md" && ok "H31 バックスラッシュで空白を書いたパスの本文のファイル" || ng "H31 バックスラッシュで空白を書いたパスの本文のファイル"
+denies $T/repo "gh pr comment 1 --body \"\$(cat $T/repo/sub/{body,clean}.md)\"" && ok "H32 cat で読む、ブレース展開で書いたパスの本文のファイル" || ng "H32 cat で読む、ブレース展開で書いたパスの本文のファイル"
+cd_forms=(
+  'pushd sub && gh pr create --draft --title t --body-file only-in-sub.md'
+  'for i in 1 2; do gh pr comment 1 --body-file only-in-sub.md; cd sub; done'
+  "bash -c 'cd sub && gh pr create --draft --title t --body-file only-in-sub.md'"
+)
+all_deny "H38 cd と pushd は、コマンドのどこにあっても数える（pushd、gh の後、引用符の中）" $T/repo $cd_forms
+denies $T/repo 'gh pr create --draft --title t --body-file ~nobody/body.md' && ok "H39 ~ユーザー名 で書いた本文のファイル" || ng "H39 ~ユーザー名 で書いた本文のファイル"
+silent $T/repo 'N=1; gh pr view $N --json body && gh api repos/o/r/pulls/$N/comments -F per_page=$N' && ok "H19 本文のファイル以外の変数では止めない" || ng "H19 本文のファイル以外の変数では止めない"
+silent $T/repo "cd sub && gh pr create --draft --title t --body-file $T/repo/clean.md" && ok "H20 cd があっても、絶対パスの本文のファイルは止めない" || ng "H20 cd があっても、絶対パスの本文のファイルは止めない"
+silent $T/repo "cd sub && gh pr create --draft --title t --body ok && python3 -c 'print(1 <= 2)'" && ok "H33 cd があっても、比較の <= は本文のファイルとして扱わない" || ng "H33 cd があっても、比較の <= は本文のファイルとして扱わない"
+
+# --- 拒否の理由に出すもの。名指したファイルの行には、検査の文字列に当たらない値（トークンなど）が同じ行にありうる ---
+print -r -- 'ORG_TOKEN=zzsecretzz-abcdef123' > $T/repo/secret.env
+out=$(judge $T/repo 'gh secret set -f secret.env')
+print -r -- "$out" | is_decision deny && [[ $out == *"secret.env:1:zzsecretzz"* && $out != *abcdef123* ]] && ok "H40 名指したファイルで当たったら、理由にはパス・行番号・当たった部分だけを出す" || ng "H40 名指したファイルで当たったら、理由にはパス・行番号・当たった部分だけを出す"
+out=$(judge $T/repo 'gh pr comment 1 --body "keep zzsecretzz-abcdef123 here"')
+print -r -- "$out" | is_decision deny && [[ $out == *"keep zzsecretzz-abcdef123 here"* ]] && ok "H41 コマンドの文で当たったら、理由に行の全文を出す" || ng "H41 コマンドの文で当たったら、理由に行の全文を出す"
+out=$(judge $T/repo 'gh api -X GET search/issues -f q=zzsecretzz')
+print -r -- "$out" | is_decision deny && [[ $out == *"URL に書けば"* && $out == *"REST の GET"* ]] && ok "H46 フィールドを付けた gh api を止めるとき、読み取りへの書き直し方（問い合わせを URL に書く、GraphQL は REST の GET にする）を理由で示す" || ng "H46 フィールドを付けた gh api を止めるとき、読み取りへの書き直し方（問い合わせを URL に書く、GraphQL は REST の GET にする）を理由で示す"
+out=$(judge $T/repo 'gh pr comment 1 --body zzsecretzz')
+print -r -- "$out" | is_decision deny && [[ $out == *"ユーザーに頼む"* ]] && ok "H49 当たって止めるとき、組織のリポジトリへの書き込みはユーザーに頼むことを理由で示す" || ng "H49 当たって止めるとき、組織のリポジトリへの書き込みはユーザーに頼むことを理由で示す"
+
+# --- 検査ができなければ確認を求める ---
+git init -q $T/broken && print -r -- '(' > $T/broken/.git/info/sensitive-patterns
+judge $T/broken 'gh pr create --draft --title t --body clean' | is_decision ask && ok "H10 検査ができなければ確認を求める" || ng "H10 検査ができなければ確認を求める"
+# git のテスト用の変数で、所有者の不一致（dubious ownership）による git の失敗を起こす
+payload $T/repo 'gh pr create --draft --title t --body clean' | GIT_TEST_ASSUME_DIFFERENT_OWNER=1 $HOOK 2>$T/hookerr | is_decision ask && ok "H18 git の実行が失敗したら確認を求める" || ng "H18 git の実行が失敗したら確認を求める"
+# hook の中の subprocess.run を、例外を出すものに差し替えて起動する
+payload $T/repo 'gh pr create --draft --title t --body clean' | python3 -c 'import runpy, subprocess, sys
+def fail(*args, **kwargs): raise RuntimeError("injected")
+subprocess.run = fail
+runpy.run_path(sys.argv[1], run_name="__main__")' $HOOK 2>$T/hookerr | is_decision ask && ok "H21 想定外の例外でも確認を求める" || ng "H21 想定外の例外でも確認を求める"
+print -r -- '{"tool_name": "Bash", "tool_input": {"command": "gh pr' | $HOOK 2>$T/hookerr | is_decision ask && ok "H24 入力が読めなければ確認を求める" || ng "H24 入力が読めなければ確認を求める"
+echo "---"; echo "passed=$pass failed=$fail"
+[ $fail -eq 0 ]

@@ -1,0 +1,84 @@
+#!/bin/zsh
+# review-time（比べるスキルの時間の内訳）の、ほかのセッションにいた時間を除く思考と、--start で数え始めを与える契約のテスト。
+# 使い方: tests/review-time [dotfiles の作業ツリー（既定はこのスクリプトのあるリポジトリ）]
+# 一時のディレクトリを HOME にして、作り物の会話の記録だけを読ませる。本物の会話の記録は読まない。
+# 名前の番号（R1 など）は識別子で、並びの順ではない。要るもの: zsh、python3。
+WT=${1:-${0:A:h:h}}
+RT=$WT/.claude/skills/self-review-pr-compare/scripts/review-time
+T=$(mktemp -d)
+trap 'rm -rf $T' EXIT
+trap 'exit 130' INT TERM HUP
+pass=0; fail=0
+ok() { pass=$((pass+1)); echo "PASS $1"; }
+ng() { fail=$((fail+1)); echo "FAIL $1"; }
+
+# 会話の記録を作る。引数は <ファイル> と、<種類>:<分> の並び（分は 2026-01-01T00:00:00Z からの分）
+#   h ユーザーの入力、a Claude の応答、k 比べるスキルの呼び出し（Claude の Skill の道具）
+#   p claude -p で起こした会話の入力（entrypoint が sdk-cli）、s サブエージェントの記録の入力（isSidechain）
+#   m メタの記録、r 道具の結果、n 背景のエージェントの報告
+cat > $T/mk.py <<'EOF'
+import json, sys
+from datetime import datetime, timedelta, timezone
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+out = []
+for i, spec in enumerate(sys.argv[2:]):
+    kind, minute = spec.split(":")
+    ts = (T0 + timedelta(minutes=float(minute))).isoformat().replace("+00:00", "Z")
+    e = {"type": "user", "timestamp": ts, "uuid": f"u{i}", "entrypoint": "cli", "message": {"role": "user", "content": "ok"}}
+    if kind == "a":
+        e = {"type": "assistant", "timestamp": ts, "uuid": f"u{i}", "message": {"content": [{"type": "text", "text": "x" * 500}]}}
+    elif kind == "k":
+        e = {"type": "assistant", "timestamp": ts, "uuid": f"u{i}", "message": {"content": [{"type": "tool_use", "id": f"t{i}", "name": "Skill", "input": {"skill": "self-review-pr-compare"}}]}}
+    elif kind == "p":
+        e["entrypoint"] = "sdk-cli"
+    elif kind == "s":
+        e["isSidechain"] = True
+    elif kind == "m":
+        e["isMeta"] = True
+    elif kind == "r":
+        e["message"]["content"] = [{"type": "tool_result", "tool_use_id": "t0", "content": "done"}]
+    elif kind == "n":
+        e["message"]["content"] = "<task-notification>done</task-notification>"
+    out.append(json.dumps(e, ensure_ascii=False))
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+EOF
+# このセッションの記録を作り、ほかのセッションの記録を引数のとおりに作って、区間の全体を集計する。$1 は場合の名前、$2 はこのセッションの並び（空白区切り）、残りはほかのセッションの並び（1 引数が 1 つの記録）
+run() {
+  local name=$1 cur=$2; shift 2
+  local home=$T/$name proj=$T/$name/.claude/projects
+  mkdir -p $proj/cur
+  python3 $T/mk.py $proj/cur/s0.jsonl ${=cur}
+  local i=0
+  for o in "$@"; do i=$((i+1)); mkdir -p $proj/o$i; python3 $T/mk.py $proj/o$i/s$i.jsonl ${=o}; done
+  HOME=$home python3 $RT --transcript $proj/cur/s0.jsonl --start 2026-01-01T00:00:00Z --end 2026-01-02T00:00:00Z
+}
+# 思考の空きは 1〜11 分の 10 分（11 分にユーザーの入力が届く）
+CUR='h:0 a:1 h:11'
+
+out=$(run r1 $CUR 'h:5')
+[[ $out == *"除く思考 0（"* ]] && ok "R1 思考の空きの間にほかのセッションへのユーザーの入力があれば、除く思考からその空きを除く" || ng "R1 思考の空きの間にほかのセッションへのユーザーの入力があれば、除く思考からその空きを除く: $out"
+[[ $out == *": 思考 10・"* ]] && ok "R7 思考の欄そのものは、ほかのセッションの入力があっても変えない" || ng "R7 思考の欄そのものは、ほかのセッションの入力があっても変えない: $out"
+out=$(run r2 $CUR 'h:3 h:5')
+[[ $out == *"戻ってからを残すと 6）"* ]] && ok "R2 戻ってからを残す値は、除いた空きのうち、ほかのセッションへの最後の入力からこのセッションへの入力までを残す" || ng "R2 戻ってからを残す値は、除いた空きのうち、ほかのセッションへの最後の入力からこのセッションへの入力までを残す: $out"
+out=$(run r3 $CUR 'h:1 h:11')
+[[ $out == *"除く思考 10（"* ]] && ok "R3 空きの端と同じ時刻の入力は、空きの間に数えない" || ng "R3 空きの端と同じ時刻の入力は、空きの間に数えない: $out"
+out=$(run r4 $CUR 'p:5')
+[[ $out == *"除く思考 10（"* ]] && ok "R4 claude -p で起こした会話の入力は、ユーザーの入力に数えない" || ng "R4 claude -p で起こした会話の入力は、ユーザーの入力に数えない: $out"
+out=$(run r5 $CUR 's:5')
+[[ $out == *"除く思考 10（"* ]] && ok "R5 サブエージェントの記録の入力は、ユーザーの入力に数えない" || ng "R5 サブエージェントの記録の入力は、ユーザーの入力に数えない: $out"
+out=$(run r6 $CUR 'm:5' 'r:5' 'n:5')
+[[ $out == *"除く思考 10（"* ]] && ok "R6 メタの記録・道具の結果・背景の報告は、ユーザーの入力に数えない" || ng "R6 メタの記録・道具の結果・背景の報告は、ユーザーの入力に数えない: $out"
+out=$(run r8 'h:0 a:1 h:71' 'h:30')
+[[ $out == *"不在 70 分"* && $out == *"除く思考 0（戻ってからを残すと 0）"* ]] && ok "R8 60 分を超える空き（不在）は、ほかのセッションの入力があっても、除く思考の計算に入れない" || ng "R8 60 分を超える空き（不在）は、ほかのセッションの入力があっても、除く思考の計算に入れない: $out"
+
+# 今のセッションの集計で、--start があれば、比べるスキルの最後の呼び出しでなくその時刻から集計する。スキルの呼び出しは 0 分、思考の空きは呼び出しの前の -19〜-9 分と、後の 0〜10 分・11〜21 分
+home=$T/r9; mkdir -p $home/.claude/projects/cur
+python3 $T/mk.py $home/.claude/projects/cur/0000aaaa-0000-0000-0000-000000000001.jsonl h:-20 a:-19 h:-9 k:0 h:10 a:11 h:21
+out=$(HOME=$home CLAUDE_CODE_SESSION_ID=0000aaaa-0000-0000-0000-000000000001 python3 $RT self-review-pr-compare --start 2026-01-01T00:11:00Z)
+[[ $out == *": 思考 10・"* ]] && ok "R9 今のセッションの集計で --start を渡すと、スキルの最後の呼び出しでなくその時刻から集計する" || ng "R9 今のセッションの集計で --start を渡すと、スキルの最後の呼び出しでなくその時刻から集計する: $out"
+out=$(HOME=$home CLAUDE_CODE_SESSION_ID=0000aaaa-0000-0000-0000-000000000001 python3 $RT self-review-pr-compare)
+[[ $out == *": 思考 20・"* ]] && ok "R10 --start が無ければ、スキルの最後の呼び出しから集計する" || ng "R10 --start が無ければ、スキルの最後の呼び出しから集計する: $out"
+
+echo "---"; echo "passed=$pass failed=$fail"
+[ $fail -eq 0 ]

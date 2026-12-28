@@ -1,1 +1,0 @@
-../../review-pr/references/pr-review-steps.md

@@ -1,8 +1,17 @@
 {
   "permissions": {
+    "allow": [
+      "Bash(~/.claude/hooks/pr-workflow-guard record *)"
+    ],
     "deny": [
       "Read(.env*)",
+      "Read(!*.sample)",
+      "Read(!*.example)",
+      "Read(!*.template)",
       "Edit(.env*)",
+      "Read(//**/.env)",
+      "Read(//**/.env.bak)",
+      "Read(//**/.env.local)",
       "Bash(cat .env*)",
       "Bash(less .env*)",
       "Bash(more .env*)",
@@ -10,22 +19,9 @@
       "Bash(tail .env*)",
       "Bash(source .env*)",
       "Bash(. .env*)"
-    ],
-    "allow": [
-      "Bash(~/.claude/hooks/pr-workflow-guard record *)"
     ]
   },
   "hooks": {
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cat ~/.claude/hooks/collab-reminder.json"
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "matcher": "Bash",
@@ -33,19 +29,107 @@
           {
             "type": "command",
             "command": "~/.claude/hooks/pr-workflow-guard hook"
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/sensitive-text-guard"
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task|SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/role-agent-gate"
+          }
+        ]
+      },
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/role-skill-gate"
+          }
+        ]
+      }
+    ],
+    "MessageDisplay": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/lang-guard display"
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/lang-guard batch"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/lang-guard stop"
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/compact-provenance"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/compact-reread"
           }
         ]
       }
     ]
   },
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
   "enabledPlugins": {
     "slack@claude-plugins-official": true,
     "skill-creator@claude-plugins-official": true
   },
+  "skillOverrides": {
+    "research-problem": "name-only",
+    "research-requirements": "name-only",
+    "research-verification": "name-only",
+    "research-approaches": "name-only",
+    "research-user-ideas": "name-only",
+    "research-decision": "name-only"
+  },
+  "cleanupPeriodDays": 90,
   "effortLevel": "xhigh",
   "tui": "fullscreen",
   "theme": "custom:hiratch",
   "preferredNotifChannel": "terminal_bell",
   "remoteControlAtStartup": true,
-  "agentPushNotifEnabled": true
+  "agentPushNotifEnabled": true,
+  "feedbackDrafts": "off"
 }

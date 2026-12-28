@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""担当への依頼に確認を挟む。Claude Code の PreToolUse hook として Agent ツールと SendMessage ツールの呼び出しを検査する。
+
+依頼先が ~/.claude/agents/ に定義した担当（Agent ファイルの frontmatter の name）か、すべてのツールを持つ組み込みの Agent（general-purpose・claude）なら、確認ダイアログを出す。
+それ以外の組み込みの Agent（Explore など）やプラグインの Agent への依頼は、読み取りだけの調査に使うことが多いので通す。
+比べるスキル（名前が -compare で終わる）を使った会話では、比べるスキルが並走させる Agent への依頼も通す。並走させるためのスキルなので、使うこと自体が起動の承認になるため。研究担当はそこに入らず、確認を挟む。research-flow が、起動ごとの確認ダイアログを前提に、チャットで承認を求めないため。
+SendMessage は、宛先がこのセッションのサブエージェントなら通し、それ以外には確認ダイアログを出す。サブエージェントは起動のときに承認を経ていて、続きの依頼（反証など）のたびに確認を挟むと、ユーザーが応じるまでそこで止まるため。他のセッションへの送信は、依頼先の種類を宛先から判別できないので確認を挟む。このセッションのサブエージェントかは、会話の記録の隣のサブエージェントの記録の有無で判別する。
+
+使い方:
+  role-agent-gate
+      PreToolUse の入力 JSON を stdin から読み、確認が要る呼び出しなら判定を JSON で stdout に書く
+
+契約のテスト: tests/role-agent-gate。このスクリプトを直したら流す。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROLE_AGENTS_DIR = Path.home() / ".claude" / "agents"
+# Agent ツールは、hook の入力では Agent、-p の拒否の記録では Task という名前で現れる
+AGENT_TOOL_NAMES = frozenset({"Agent", "Task"})
+NAME_LINE = re.compile(r"^name:\s*(\S+)\s*$", re.MULTILINE)
+# ファイルを編集でき、担当の代わりに同じ仕事をこなせる組み込みの Agent。担当を止めても、ここを経由して同じ仕事が行われないようにする
+GATED_BUILTIN_AGENTS = frozenset({"general-purpose", "claude"})
+MESSAGE_TOOL_NAME = "SendMessage"
+# サブエージェントの ID は英数字だけ。他のセッションの宛先（名前や uds: のソケット）と、パスを含む宛先を除く
+SUBAGENT_ID = re.compile(r"^[A-Za-z0-9]+$")
+# 比べるスキルが並走させる Agent（steps と /code-review を走らせる開発担当、人事のスキルを走らせる人事担当、反証などを頼む組み込みの Agent）
+COMPARE_SKILL_AGENTS = GATED_BUILTIN_AGENTS | {"Dev", "HR"}
+# スキルが読み込まれると、会話の記録に、その場所から始まる発言が残る（2026-12 に手元の記録で確かめた形。ユーザーが打ったときも Claude が呼んだときも同じ）。この形が変われば当たらなくなり、確認を挟む側に戻る。記録の行の引用（引用符の前に \ が付く）や、発言の途中での引用には当たらない
+COMPARE_SKILL_LOADED = re.compile(r'"text":\s*"Base directory for this skill: [^"\\]+-compare\\n')
+
+
+def main() -> None:
+    event = json.load(sys.stdin)
+    tool_name = event.get("tool_name")
+    tool_input = event.get("tool_input") or {}
+    if tool_name == MESSAGE_TOOL_NAME:
+        to = tool_input.get("to")
+        if not is_own_subagent(event, to):
+            ask(f"{to} へのメッセージには、ユーザーの承認が要る")
+    elif tool_name in AGENT_TOOL_NAMES:
+        requested = tool_input.get("subagent_type")
+        gated = requested in GATED_BUILTIN_AGENTS or requested in role_agent_names()
+        approved = requested in COMPARE_SKILL_AGENTS and uses_compare_skill(event)
+        if gated and not approved:
+            ask(f"{requested} への依頼には、ユーザーの承認が要る")
+
+
+def ask(reason: str) -> None:
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "ask",
+            "permissionDecisionReason": reason,
+        }
+    }, ensure_ascii=False))
+
+
+def is_own_subagent(event: dict, to: object) -> bool:
+    # Claude Code はサブエージェントの記録を、会話の記録（<セッション>.jsonl）の隣の <セッション>/subagents/agent-<ID>.jsonl に置く（文書に記載は無く、2026-11 に記録の置き場で確かめた）
+    transcript = event.get("transcript_path")
+    if not transcript or not isinstance(to, str) or not SUBAGENT_ID.match(to):
+        return False
+    return (Path(transcript).with_suffix("") / "subagents" / f"agent-{to}.jsonl").is_file()
+
+
+def uses_compare_skill(event: dict) -> bool:
+    transcript = Path(event.get("transcript_path") or "")
+    if not transcript.is_file():
+        return False
+    with transcript.open(encoding="utf-8", errors="replace") as lines:
+        return any(COMPARE_SKILL_LOADED.search(line) for line in lines)
+
+
+def role_agent_names() -> set[str]:
+    if not ROLE_AGENTS_DIR.is_dir():
+        return set()
+    return {name for path in ROLE_AGENTS_DIR.glob("*.md") if (name := frontmatter_name(path))}
+
+
+def frontmatter_name(path: Path) -> str | None:
+    parts = path.read_text(encoding="utf-8").split("---", 2)
+    if len(parts) < 3:
+        return None
+    match = NAME_LINE.search(parts[1])
+    return match.group(1) if match else None
+
+
+if __name__ == "__main__":
+    main()
